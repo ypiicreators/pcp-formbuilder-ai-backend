@@ -42,6 +42,29 @@ def test_recommendations_are_not_injected_into_llm_prompt():
     assert "bundle" not in kinds
 
 
+def test_first_recommendation_skips_dismissed_keys():
+    form = {
+        "sections": [
+            {
+                "id": "s1",
+                "fields": [
+                    {"id": "applicant_name", "type": "text", "label": {"en": "Name"}},
+                ],
+            }
+        ]
+    }
+    live = _live(FOLLOW_UPS)
+    assert first_recommendation(form, live) is not None
+    assert (
+        first_recommendation(
+            form,
+            live,
+            skip_keys={"rec.missing_applying_for_yourself"},
+        )
+        is None
+    )
+
+
 def test_missing_gate_matches_recommendation():
     form = {
         "sections": [

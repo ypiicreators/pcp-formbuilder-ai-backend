@@ -200,8 +200,13 @@ def _followup_when(payload: dict[str, Any]) -> dict[str, Any]:
 def first_recommendation(
     form: dict[str, Any],
     entries: list[dict[str, Any]],
+    *,
+    skip_keys: set[str] | None = None,
 ) -> dict[str, Any] | None:
+    """First matching follow-up; skip keys the admin already saw or declined."""
     matched = matching_recommendations(form, entries)
+    if skip_keys:
+        matched = [m for m in matched if str(m.get("key") or "") not in skip_keys]
     return matched[0] if matched else None
 
 

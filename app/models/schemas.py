@@ -103,6 +103,13 @@ class AssistRequest(BaseModel):
             "edit targets exactly these fields; no resolution/clarification."
         ),
     )
+    dismissed_kb_recommendations: list[str] | None = Field(
+        default=None,
+        description=(
+            "KB recommendation entry keys the admin already answered or chose "
+            "to skip for this Assist session — do not show the follow-up again."
+        ),
+    )
 
 
 class WorkflowAssistRequest(BaseModel):

@@ -125,10 +125,17 @@ async def assist(req: AssistRequest) -> GenerateOutcome:
                 status_code=422,
                 detail="base_json must be a form object with a 'sections' array",
             )
-        return await _run_edit(req.base_json, req.prompt, req.target_field_ids)
+        return await _run_edit(
+            req.base_json,
+            req.prompt,
+            req.target_field_ids,
+            dismissed_kb_recommendations=req.dismissed_kb_recommendations,
+        )
 
     # GENERATE: no form yet -> create one from the description.
-    return await _run_generate(req.prompt)
+    return await _run_generate(
+        req.prompt, dismissed_kb_recommendations=req.dismissed_kb_recommendations
+    )
 
 
 # --- Document upload endpoint (multipart) -----------------------------------
@@ -381,11 +388,22 @@ def _sse(obj: dict) -> str:
     return f"data: {_json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
-async def _kb_followup_event(form: dict) -> dict | None:
+def _dismissed_kb_keys(raw: list[str] | None) -> set[str]:
+    if not raw:
+        return set()
+    return {k.strip() for k in raw if isinstance(k, str) and k.strip()}
+
+
+async def _kb_followup_event(
+    form: dict,
+    dismissed_kb_recommendations: list[str] | None = None,
+) -> dict | None:
     """Published follow-up fields, or None if the form already satisfies the rule."""
     try:
         kb = await fetch_live_kb()
-        rec = first_recommendation(form, kb)
+        rec = first_recommendation(
+            form, kb, skip_keys=_dismissed_kb_keys(dismissed_kb_recommendations)
+        )
     except Exception:
         logger.exception("KB follow-up check failed")
         return None
@@ -403,9 +421,10 @@ async def _kb_followup_response(
     form: dict,
     warnings: list[str] | None = None,
     diff: list | None = None,
+    dismissed_kb_recommendations: list[str] | None = None,
 ) -> GenerateOutcome:
     """If a published recommendation matches, ask before returning a proposal."""
-    follow = await _kb_followup_event(form)
+    follow = await _kb_followup_event(form, dismissed_kb_recommendations)
     if not follow:
         return GenerateResponse(form=form, warnings=warnings or [], diff=diff)
     return ClarificationResponse(
@@ -418,7 +437,11 @@ async def _kb_followup_response(
     )
 
 
-async def _run_generate(description: str) -> GenerateOutcome:
+async def _run_generate(
+    description: str,
+    *,
+    dismissed_kb_recommendations: list[str] | None = None,
+) -> GenerateOutcome:
     """Drive the generate-mode pipeline and map its result to an HTTP response."""
     clarify = assess_generate_prompt_sufficiency(description)
     if clarify:
@@ -433,11 +456,20 @@ async def _run_generate(description: str) -> GenerateOutcome:
     if result.status is GenerateStatus.FAILED:
         raise HTTPException(status_code=422, detail={"errors": result.errors})
 
-    return await _kb_followup_response(result.form or {}, result.warnings, None)
+    return await _kb_followup_response(
+        result.form or {},
+        result.warnings,
+        None,
+        dismissed_kb_recommendations=dismissed_kb_recommendations,
+    )
 
 
 async def _run_edit(
-    base_json: dict, instruction: str, target_field_ids: list[str] | None = None
+    base_json: dict,
+    instruction: str,
+    target_field_ids: list[str] | None = None,
+    *,
+    dismissed_kb_recommendations: list[str] | None = None,
 ) -> GenerateOutcome:
     """Drive the edit-mode pipeline and map its result to an HTTP response."""
     kb_choice = parse_followup_choice(instruction, target_field_ids)
@@ -470,7 +502,10 @@ async def _run_edit(
         raise HTTPException(status_code=422, detail={"errors": result.errors})
 
     return await _kb_followup_response(
-        result.form or {}, result.warnings, result.diff
+        result.form or {},
+        result.warnings,
+        result.diff,
+        dismissed_kb_recommendations=dismissed_kb_recommendations,
     )
 
 
