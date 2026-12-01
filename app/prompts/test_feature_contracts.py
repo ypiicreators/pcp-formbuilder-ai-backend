@@ -259,6 +259,32 @@ def test_ekyc_autofill_and_highlight_ok():
     assert result.ok, result.error_messages()
 
 
+def test_compact_api_trigger_includes_api_config_summary():
+    form = _section(
+        {
+            "id": "fetch",
+            "type": "api_trigger",
+            "label": {"en": "Fetch"},
+            "api_config": {
+                "endpoint": "api/public/x",
+                "lock_filled_fields": True,
+                "auto_fill_mapping": {
+                    "CustomObject.values.a": "child_name",
+                    "CustomObject.values.b": "date_of_birth",
+                },
+            },
+        }
+    )
+    field = compact_form(form)["sections"][0]["fields"][0]
+    summary = field.get("api_config_summary") or {}
+    assert summary.get("endpoint") == "api/public/x"
+    assert summary.get("lock_filled_fields") is True
+    assert summary.get("auto_fill_target_field_ids") == [
+        "child_name",
+        "date_of_birth",
+    ]
+
+
 def test_compact_marks_new_features():
     form = _section({
         "id": "scan",

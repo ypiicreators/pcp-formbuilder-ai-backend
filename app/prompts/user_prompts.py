@@ -338,6 +338,18 @@ RULES:
   plus allowedTypes / maxSizeMB on the file field. Live capture does not use OCR.
 - API lookup button: setProp trigger_mode + api_config (endpoint required) on
   api_trigger, or setColumnProp on an _api_trigger/button column.
+- API trigger field locking (Config panel: "Lock all fields" / "Lock specific
+  fields conditionally") lives under api_config on the api_trigger field:
+  lock_filled_fields=true locks every auto-filled field; omit/false unchecks it.
+  lock_filled_fields_conditional is a comma-separated list of form field ids to
+  lock after success. Use api_config_summary.auto_fill_target_field_ids in the
+  compact view (values from auto_fill_mapping) when the user asks to list targets.
+  Emit ONE setProp per api_trigger with property "api_config" and a PARTIAL value
+  object containing only keys you change (e.g. lock_filled_fields: false,
+  lock_filled_fields_conditional: "id1,id2,...") — the server merges into the
+  existing api_config and keeps endpoint, payload_mapping, auto_fill_mapping, etc.
+  Uncheck "lock all": set lock_filled_fields to false. Enable specific lock:
+  set lock_filled_fields_conditional to the comma-separated target field ids.
 - Computed table: setProp computation (operation, source_table, match_key) —
   never formula.
 - Options from another table: setColumnProp datasource

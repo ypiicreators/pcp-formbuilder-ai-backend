@@ -157,6 +157,9 @@ def _compact_field(fld: Any) -> dict[str, Any]:
     if features:
         c["features"] = features
 
+    if fld.get("type") == "api_trigger" and isinstance(fld.get("api_config"), dict):
+        c["api_config_summary"] = _api_config_summary(fld["api_config"])
+
     return c
 
 
@@ -182,6 +185,10 @@ def _compact_column(col: dict[str, Any]) -> dict[str, Any]:
     features = [k for k in FEATURE_MARKER_KEYS if col.get(k)]
     if features:
         c["features"] = features
+    if col.get("type") in ("_api_trigger", "button") and isinstance(
+        col.get("api_config"), dict
+    ):
+        c["api_config_summary"] = _api_config_summary(col["api_config"])
     return c
 
 
@@ -229,3 +236,35 @@ def _en(loc: Any) -> str:
 
 def _as_list(value: Any) -> list:
     return value if isinstance(value, list) else []
+
+
+def _api_config_summary(api_config: dict[str, Any]) -> dict[str, Any]:
+    """
+    Small slice of api_config for edit-mode prompts (lock flags + autofill targets).
+
+    Full api_config bodies are omitted from compaction to save tokens; this summary
+    is enough for lock_filled_fields / lock_filled_fields_conditional edits.
+    """
+    summary: dict[str, Any] = {}
+    endpoint = api_config.get("endpoint")
+    if isinstance(endpoint, str) and endpoint.strip():
+        summary["endpoint"] = endpoint.strip()
+    if api_config.get("lock_filled_fields") is True:
+        summary["lock_filled_fields"] = True
+    cond = api_config.get("lock_filled_fields_conditional")
+    if isinstance(cond, str):
+        summary["lock_filled_fields_conditional"] = cond
+    elif "lock_filled_fields_conditional" in api_config:
+        summary["lock_specific_fields_enabled"] = True
+    mapping = api_config.get("auto_fill_mapping")
+    if isinstance(mapping, dict):
+        targets = sorted(
+            {
+                str(v).strip()
+                for v in mapping.values()
+                if v is not None and str(v).strip()
+            }
+        )
+        if targets:
+            summary["auto_fill_target_field_ids"] = targets
+    return summary

@@ -76,6 +76,47 @@ def test_unset_section_prop():
     assert "visibleWhen" not in applied.form["sections"][1]
 
 
+def test_set_prop_merges_partial_api_config():
+    form = {
+        "sections": [
+            {
+                "id": "s1",
+                "title": {"en": "S"},
+                "fields": [
+                    {
+                        "id": "fetch",
+                        "type": "api_trigger",
+                        "api_config": {
+                            "endpoint": "api/x",
+                            "auto_fill_mapping": {"a": "field_a", "b": "field_b"},
+                            "lock_filled_fields": True,
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    parsed = parse_change_set([
+        {
+            "op": "setProp",
+            "fieldId": "fetch",
+            "property": "api_config",
+            "value": {
+                "lock_filled_fields": False,
+                "lock_filled_fields_conditional": "field_a,field_b",
+            },
+        }
+    ])
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    cfg = applied.form["sections"][0]["fields"][0]["api_config"]
+    assert cfg["endpoint"] == "api/x"
+    assert cfg["auto_fill_mapping"] == {"a": "field_a", "b": "field_b"}
+    assert "lock_filled_fields" not in cfg
+    assert cfg["lock_filled_fields_conditional"] == "field_a,field_b"
+
+
 def test_unknown_update_column_has_hint():
     parsed = parse_change_set([
         {"op": "addColumn", "value": {"id": "x", "type": "text"}},

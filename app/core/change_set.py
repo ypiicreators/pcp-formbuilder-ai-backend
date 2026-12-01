@@ -559,12 +559,43 @@ def _validate_op_targets(
     return ""
 
 
+def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge partial api_config patches without dropping endpoint/mapping."""
+    merged = copy.deepcopy(existing)
+    for key, val in patch.items():
+        if key == "lock_filled_fields" and val is False:
+            merged.pop("lock_filled_fields", None)
+            continue
+        if key == "lock_filled_fields_conditional":
+            if val is None or val is False:
+                merged.pop("lock_filled_fields_conditional", None)
+            else:
+                merged[key] = val
+            continue
+        if (
+            key == "auto_fill_mapping"
+            and isinstance(val, dict)
+            and isinstance(merged.get(key), dict)
+        ):
+            merged[key] = {**merged[key], **val}
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
 def _apply_one(op: Op, form: dict) -> str:
     """Mutate `form` for a single (already-validated) op. Returns changed id."""
     index = build_index(form)
 
     if op.type is OpType.SET_PROP:
-        index.get_field(op.field_id).node[op.property] = op.value
+        node = index.get_field(op.field_id).node
+        if op.property == "api_config" and isinstance(op.value, dict):
+            existing = node.get("api_config")
+            node["api_config"] = _merge_api_config(
+                existing if isinstance(existing, dict) else {}, op.value
+            )
+        else:
+            node[op.property] = op.value
         return op.field_id
 
     if op.type is OpType.UNSET_PROP:
@@ -612,7 +643,14 @@ def _apply_one(op: Op, form: dict) -> str:
 
 
     if op.type is OpType.SET_COLUMN_PROP:
-        index.get_column(op.table_id, op.field_id).node[op.property] = op.value
+        col = index.get_column(op.table_id, op.field_id).node
+        if op.property == "api_config" and isinstance(op.value, dict):
+            existing = col.get("api_config")
+            col["api_config"] = _merge_api_config(
+                existing if isinstance(existing, dict) else {}, op.value
+            )
+        else:
+            col[op.property] = op.value
         return op.table_id
 
     if op.type is OpType.UNSET_COLUMN_PROP:
