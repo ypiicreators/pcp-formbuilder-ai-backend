@@ -38,6 +38,7 @@ _STOPWORDS = frozenset({
     "remove", "this", "that", "is", "be", "as", "it", "and", "or", "with",
     "value", "values", "option", "options", "label", "when", "if", "hidden",
     "visible", "show", "hide", "enable", "disable", "readonly", "not",
+    "non", "optional", "unrequired",
 })
 
 #: Phrases that signal the admin wants EVERY match.
@@ -49,11 +50,23 @@ _ALL_INTENT_RE = re.compile(
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
+#: Admin spelling / locale variants so "licence number" matches "License Number".
+_TOKEN_ALIASES = {
+    "licence": "license",
+    "licences": "licenses",
+    "feild": "field",
+    "feilds": "fields",
+}
+
+
 def _tokens(text: str) -> list[str]:
     """Lowercase word tokens, splitting camelCase / snake_case boundaries."""
     # break camelCase: insert space before caps
     spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
-    return _TOKEN_RE.findall(spaced.lower())
+    out: list[str] = []
+    for tok in _TOKEN_RE.findall(spaced.lower()):
+        out.append(_TOKEN_ALIASES.get(tok, tok))
+    return out
 
 
 def _content_tokens(text: str) -> set[str]:

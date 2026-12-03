@@ -384,6 +384,55 @@ def test_set_prop_whole_field_value_becomes_add_field():
     assert [o["value"] for o in gender["options"]] == [1, 2]
 
 
+def test_unrelated_textarea_column_not_rewritten_on_other_edit():
+    form = {
+        "sections": [
+            {
+                "id": "reg",
+                "fields": [
+                    {
+                        "id": "dsn_no",
+                        "type": "text",
+                        "label": {"en": "License Number"},
+                        "required": True,
+                    }
+                ],
+            },
+            {
+                "id": "weapon",
+                "fields": [
+                    {
+                        "id": "heir_details",
+                        "type": "table",
+                        "label": {"en": "Heir"},
+                        "columns": [
+                            {
+                                "id": "heir_address",
+                                "type": "textarea",
+                                "label": {"en": "Heir's Address"},
+                                "required": True,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+    parsed = parse_change_set(
+        [
+            {"op": "unsetProp", "fieldId": "dsn_no", "property": "required"},
+            {"op": "unsetProp", "fieldId": "email_id", "property": "required"},
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    assert "required" not in applied.form["sections"][0]["fields"][0]
+    addr = applied.form["sections"][1]["fields"][0]["columns"][0]
+    assert addr["type"] == "textarea"
+    assert "capitalizeFirstWord" not in addr
+
+
 def test_textarea_table_column_coerced_to_text():
     form = {
         "sections": [

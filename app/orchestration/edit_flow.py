@@ -232,7 +232,7 @@ def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]
             continue
         if op.table_id and op.table_id in keep_field_ids:
             kept.append(op)
-    return kept if kept else ops
+    return kept
 
 
 _TYPE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -254,6 +254,26 @@ def _unique_type_field_ids(form: dict[str, Any], instruction: str) -> set[str]:
         if len(ids) == 1:
             return {ids[0]}
     return set()
+
+
+def _ids_losing_required(form: dict[str, Any], ops: list[Op]) -> set[str]:
+    """Field ids this change-set actually makes optional (currently required)."""
+    from app.core.form_index import build_index
+
+    index = build_index(form)
+    ids: set[str] = set()
+    for op in ops:
+        if not op.field_id or op.property != "required":
+            continue
+        dropping = op.type is OpType.UNSET_PROP or (
+            op.type is OpType.SET_PROP and op.value in (False, None)
+        )
+        if not dropping:
+            continue
+        entry = index.get_field(op.field_id)
+        if entry is not None and entry.node.get("required") is True:
+            ids.add(op.field_id)
+    return ids
 
 
 def _keep_field_ids_for_edit(
@@ -314,6 +334,13 @@ def _parse_apply_validate(
     keep = set(keep_field_ids or ())
     if target_field_ids:
         keep.update(t for t in target_field_ids if t)
+    losing_required = _ids_losing_required(form, parsed.ops)
+    if not keep:
+        keep = losing_required
+    elif losing_required:
+        narrowed = keep & losing_required
+        if narrowed:
+            keep = narrowed
     ops = _ops_for_targets(parsed.ops, keep or None)
     applied: ApplyResult = apply_change_set(form, ops)
     if not applied.ok:
@@ -331,22 +358,19 @@ def _parse_apply_validate(
 
     result = validate_form(bound)
     if not result.ok:
+        # Imported production JSON often already fails L1 (e.g. table column
+        # type "textarea"). Do not block an unrelated edit, and do not rewrite
+        # those columns. Only NEW errors from this change-set fail the request.
         preexisting = {
-            (e.code, e.field_id)
-            for e in validate_form(form).errors
-            if e.code == "static_option_value_not_integer"
+            (e.code, e.field_id, e.path) for e in validate_form(form).errors
         }
         blocking = [
             e
             for e in result.errors
-            if not (
-                e.code == "static_option_value_not_integer"
-                and (e.code, e.field_id) in preexisting
-            )
+            if (e.code, e.field_id, e.path) not in preexisting
         ]
         if blocking:
             return _StepOutcome(ok=False, errors=[str(e) for e in blocking])
-        # Canvas already had string option values; don't block a later edit.
         kb_warnings.extend(str(e) for e in result.errors)
 
     return _StepOutcome(

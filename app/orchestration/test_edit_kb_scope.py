@@ -64,6 +64,97 @@ def _form():
     }
 
 
+def test_optional_edit_does_not_strip_unrelated_required_false_keys():
+    form = {
+        "sections": [
+            {
+                "id": "reg",
+                "title": {"en": "Reg"},
+                "fields": [
+                    {
+                        "id": "dsn_no",
+                        "type": "text",
+                        "label": {"en": "License Number"},
+                        "required": True,
+                    },
+                    {
+                        "id": "email_id",
+                        "type": "email",
+                        "label": {"en": "Email ID"},
+                        "required": False,
+                    },
+                    {
+                        "id": "UIN",
+                        "type": "text",
+                        "label": {"en": "UIN"},
+                        "required": False,
+                        "hidden": True,
+                    },
+                ],
+            }
+        ]
+    }
+    raw = json.dumps(
+        [
+            {"op": "unsetProp", "fieldId": "dsn_no", "property": "required"},
+            {"op": "unsetProp", "fieldId": "email_id", "property": "required"},
+            {"op": "setProp", "fieldId": "UIN", "property": "required", "value": False},
+        ]
+    )
+    outcome = _parse_apply_validate(form, raw, user_text="make licence number optional")
+    assert outcome.ok, outcome.errors
+    fields = {f["id"]: f for f in outcome.updated["sections"][0]["fields"]}
+    assert "required" not in fields["dsn_no"]
+    assert fields["email_id"].get("required") is False
+    assert fields["UIN"].get("required") is False
+
+
+def test_preexisting_invalid_column_type_does_not_block_unrelated_edit():
+    form = {
+        "sections": [
+            {
+                "id": "reg",
+                "title": {"en": "Reg"},
+                "fields": [
+                    {
+                        "id": "dsn_no",
+                        "type": "text",
+                        "label": {"en": "License Number"},
+                        "required": True,
+                    }
+                ],
+            },
+            {
+                "id": "weapon",
+                "title": {"en": "Weapon"},
+                "fields": [
+                    {
+                        "id": "heir_details",
+                        "type": "table",
+                        "label": {"en": "Heir"},
+                        "columns": [
+                            {
+                                "id": "heir_address",
+                                "type": "textarea",
+                                "label": {"en": "Heir's Address"},
+                                "required": True,
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+    raw = json.dumps(
+        [{"op": "unsetProp", "fieldId": "dsn_no", "property": "required"}]
+    )
+    outcome = _parse_apply_validate(form, raw, user_text="make licence number optional")
+    assert outcome.ok, outcome.errors
+    assert "required" not in outcome.updated["sections"][0]["fields"][0]
+    addr = outcome.updated["sections"][1]["fields"][0]["columns"][0]
+    assert addr["type"] == "textarea"
+
+
 def test_property_edit_does_not_bind_kb_on_other_fields():
     raw = json.dumps(
         [{"op": "setProp", "fieldId": "tehsil", "property": "required", "value": False}]

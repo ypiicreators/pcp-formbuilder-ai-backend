@@ -487,6 +487,13 @@ def apply_change_set(form: dict[str, Any], ops: list[Op]) -> ApplyResult:
             op.value.get("options"), list
         ):
             op.value["options"] = _integer_static_options(op.value["options"])
+    for op in ops:
+        if op.type is OpType.ADD_COLUMN and isinstance(op.value, dict) and "type" in op.value:
+            op.value["type"] = coerce_column_type(op.value["type"])
+        if op.type is OpType.SET_COLUMN_PROP and op.property == "type":
+            op.value = coerce_column_type(op.value)
+
+    ops = _drop_noop_required_ops(working, ops)
 
     # First pass: validate all ops against the ORIGINAL state so we can bail
     # before mutating. addField / addColumn ids are excluded from the
@@ -544,7 +551,6 @@ def apply_change_set(form: dict[str, Any], ops: list[Op]) -> ApplyResult:
                 errors=[f"failed applying {op.type.value} on '{target}': {exc}"],
             )
 
-    coerce_form_column_types(working)
     return ApplyResult(form=working, applied_field_ids=applied)
 
 
@@ -677,6 +683,30 @@ def coerce_column_type(ctype: Any) -> Any:
         return ctype
     mapped = _COLUMN_TYPE_ALIASES.get(ctype.strip().lower())
     return mapped if mapped else ctype
+
+
+def _drop_noop_required_ops(form: dict[str, Any], ops: list[Op]) -> list[Op]:
+    """Drop required=false / unset required when the field is already optional.
+
+    The model often repeats that on every optional field; it only removes the
+    JSON key and shows up as a false diff on unrelated fields.
+    """
+    index = build_index(form)
+    kept: list[Op] = []
+    for op in ops:
+        if op.property != "required":
+            kept.append(op)
+            continue
+        if op.type is OpType.UNSET_PROP:
+            entry = index.get_field(op.field_id)
+            if entry is not None and entry.node.get("required") is not True:
+                continue
+        if op.type is OpType.SET_PROP and op.value in (False, None):
+            entry = index.get_field(op.field_id)
+            if entry is not None and entry.node.get("required") is not True:
+                continue
+        kept.append(op)
+    return kept
 
 
 def coerce_form_column_types(form: dict[str, Any]) -> None:
