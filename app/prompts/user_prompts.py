@@ -289,10 +289,6 @@ RULES:
   a brand-new section from addSection, a new field from addField, or a new column
   from addColumn. For a NEW section, emit addSection BEFORE addField to that sectionId.
   For extra fields in an EXISTING section, use that section's exact id from the list below.
-- To CREATE a field that is not in the compact view (e.g. "add gender dropdown"),
-  you MUST emit addField with sectionId + value {{ id, type, label, options? }}.
-  Type for a dropdown is "select" (never "dropdown"). Do NOT setProp / addOption
-  on an id that is not already listed — that field does not exist yet.
 - Never invent operation names. There is no updateColumn / updateField /
   updateSection. To change a property, use setProp (field), setSectionProp
   (section), or setColumnProp (table column).
@@ -451,9 +447,6 @@ CHANGE-SET REPAIR HINTS (edit mode):
   Never use a top-level "defaultValue" key.
 - addColumn requires tableId and a column value with id+type. Do not use
   addColumn unless adding a table column.
-- "setProp targets unknown field" means that id is NOT on the form. Replace
-  those ops with addField (sectionId from the compact view; type "select" for
-  a dropdown, plus label + options). Never setProp a field you have not added.
 - Show Total Sum / column total: setColumnProp showTotal=true only on the
   NUMBER column the user asked to sum. Do not invent showTotal elsewhere.
 - updateColumn is invalid; use setColumnProp. updateSection is invalid; use

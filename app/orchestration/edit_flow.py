@@ -125,7 +125,7 @@ async def run_edit_flow(
     kb_block = build_kb_prompt_block(kb_snapshot, instruction, mode="edit")
 
     # --- 2. First LLM call ------------------------------------------------
-    system_prompt = get_system_prompt(instruction, mode="edit", form=form)
+    system_prompt = get_system_prompt()
     user_prompt = build_edit_prompt(
         selection.context or {}, instruction, target_field_ids=target_field_ids
     )
@@ -180,8 +180,6 @@ async def run_edit_flow(
             return _finalize(
                 form, outcome.updated, outcome.warnings, selection.level.value
             )
-        if outcome.errors == last_errors:
-            break
         last_errors = outcome.errors
 
     # --- 5. Repair budget exhausted --------------------------------------

@@ -35,6 +35,7 @@ from enum import Enum
 from typing import Any
 
 from app.core.form_index import COLUMN_BEARING_TYPES, build_index
+from app.kb.binder import _walk_fields
 
 
 class OpType(str, Enum):
@@ -290,8 +291,34 @@ def _parse_one(op_type: OpType, raw: dict, i: int) -> tuple[Op | None, str]:
     if op_type in (OpType.SET_COLUMN_PROP, OpType.UNSET_COLUMN_PROP):
         tid = raw.get("tableId", "")
         if not tid or not fid:
+            if (
+                op_type is OpType.SET_COLUMN_PROP
+                and fid
+                and isinstance(raw.get("value"), bool)
+            ):
+                return (
+                    Op(
+                        type=OpType.SET_PROP,
+                        field_id=str(fid),
+                        property="required",
+                        value=raw.get("value"),
+                        raw=raw,
+                    ),
+                    "",
+                )
             return None, f"op[{i}] {op_type.value} requires 'tableId' and 'fieldId' (column id)"
         if not prop:
+            if op_type is OpType.SET_COLUMN_PROP and isinstance(raw.get("value"), bool):
+                return (
+                    Op(
+                        type=OpType.SET_PROP,
+                        field_id=str(fid),
+                        property="required",
+                        value=raw.get("value"),
+                        raw=raw,
+                    ),
+                    "",
+                )
             return None, (
                 f"op[{i}] {op_type.value} requires 'property'. "
                 "To move/reorder a field use moveField with fieldId and "
@@ -517,6 +544,7 @@ def apply_change_set(form: dict[str, Any], ops: list[Op]) -> ApplyResult:
                 errors=[f"failed applying {op.type.value} on '{target}': {exc}"],
             )
 
+    coerce_form_column_types(working)
     return ApplyResult(form=working, applied_field_ids=applied)
 
 
@@ -624,6 +652,44 @@ _TYPE_ALIASES = {
     "combo": "select",
     "combobox": "select",
 }
+
+#: Table columns use a smaller type set than fields. Map common LLM mistakes
+#: (e.g. textarea on an address column) so we do not 422 / spend a repair loop.
+_COLUMN_TYPE_ALIASES = {
+    **_TYPE_ALIASES,
+    "textarea": "text",
+    "text_area": "text",
+    "textbox": "text",
+    "longtext": "text",
+    "multiline": "text",
+    "email": "text",
+    "phone": "text",
+    "tel": "text",
+    "url": "text",
+    "password": "text",
+    "time": "text",
+    "datetime": "date",
+}
+
+
+def coerce_column_type(ctype: Any) -> Any:
+    if not isinstance(ctype, str):
+        return ctype
+    mapped = _COLUMN_TYPE_ALIASES.get(ctype.strip().lower())
+    return mapped if mapped else ctype
+
+
+def coerce_form_column_types(form: dict[str, Any]) -> None:
+    """In-place: rewrite invalid table-column types to the closest allowed type."""
+    for field in _walk_fields(form):
+        if field.get("type") not in COLUMN_BEARING_TYPES:
+            continue
+        cols = field.get("columns")
+        if not isinstance(cols, list):
+            continue
+        for col in cols:
+            if isinstance(col, dict) and "type" in col:
+                col["type"] = coerce_column_type(col["type"])
 
 
 def _last_section_id(form: dict[str, Any]) -> str:

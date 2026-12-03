@@ -25,14 +25,8 @@ def test_narrow_name_section_omits_table_and_ocr():
     assert "Transliteration (script conversion, e.g. English -> Punjabi)" in names
     assert "Table field configuration (row actions, keys, validators, columns)" not in names
     assert "File upload / live capture" not in names
-    slim = get_system_prompt(
-        "create a section with the applicant name english and punjabi",
-        mode="generate",
-    )
-    assert CONTRACTS_HEADER in slim
-    assert len(slim) < len(SYSTEM_PROMPT) * 0.6
-    assert "transliterationField" in slim
-    assert "enableBlurDetection" not in slim
+    assert get_system_prompt() == SYSTEM_PROMPT
+    assert CONTRACTS_HEADER in SYSTEM_PROMPT
 
 
 def test_edit_includes_table_when_form_already_has_one():

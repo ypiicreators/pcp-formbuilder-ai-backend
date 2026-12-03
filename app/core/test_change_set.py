@@ -382,3 +382,63 @@ def test_set_prop_whole_field_value_becomes_add_field():
     gender = next(f for f in applied.form["sections"][1]["fields"] if f["id"] == "gender")
     assert gender["type"] == "select"
     assert [o["value"] for o in gender["options"]] == [1, 2]
+
+
+def test_textarea_table_column_coerced_to_text():
+    form = {
+        "sections": [
+            {
+                "id": "weapon",
+                "fields": [
+                    {
+                        "id": "heir_details",
+                        "type": "table",
+                        "label": {"en": "Heir"},
+                        "columns": [
+                            {
+                                "id": "heir_name",
+                                "type": "text",
+                                "label": {"en": "Name"},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    parsed = parse_change_set(
+        [
+            {
+                "op": "addColumn",
+                "tableId": "heir_details",
+                "value": {
+                    "id": "heir_address",
+                    "type": "textarea",
+                    "label": {"en": "Address"},
+                },
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    cols = applied.form["sections"][0]["fields"][0]["columns"]
+    addr = next(c for c in cols if c["id"] == "heir_address")
+    assert addr["type"] == "text"
+
+
+def test_set_column_prop_bool_value_becomes_set_required():
+    parsed = parse_change_set(
+        [
+            {
+                "op": "setColumnProp",
+                "tableId": "declaration_section",
+                "fieldId": "checkbox_declaration",
+                "value": True,
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    assert parsed.ops[0].type.value == "setProp"
+    assert parsed.ops[0].property == "required"
+    assert parsed.ops[0].value is True

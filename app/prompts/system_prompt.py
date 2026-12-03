@@ -10,8 +10,6 @@ single source of truth shared with the validation layer. This keeps the prompt
 and the validator from drifting apart.
 """
 
-from typing import Any
-
 from app.prompts.constants import (
     ALLOWED_FIELD_TYPES,
     ALLOWED_TABLE_COLUMN_TYPES,
@@ -23,7 +21,6 @@ from app.prompts.constants import (
     PINCODE_REGEX,
     render_feature_contracts,
 )
-from app.prompts.contract_select import all_contract_names, select_contract_names
 
 #: Split marker for Anthropic prompt caching (core prefix vs feature chapters).
 CONTRACTS_HEADER = (
@@ -253,22 +250,6 @@ CORE_SYSTEM_PROMPT: str = build_core_system_prompt()
 SYSTEM_PROMPT: str = build_system_prompt()
 
 
-def get_system_prompt(
-    user_text: str = "",
-    *,
-    mode: str = "full",
-    form: dict[str, Any] | None = None,
-) -> str:
-    """
-    Return the system prompt for this request.
-
-    `mode=full` / omitted user_text with default mode keeps the historic
-    all-contracts prompt (tests, document fallback). generate/edit may omit
-    unused contract chapters; the core schema is always included.
-    """
-    if mode in {"full", ""} and not user_text:
-        return SYSTEM_PROMPT
-    names = select_contract_names(user_text, mode=mode, form=form)
-    if len(names) >= len(all_contract_names()):
-        return SYSTEM_PROMPT
-    return build_system_prompt(render_feature_contracts(names))
+def get_system_prompt() -> str:
+    """Return the shared full system prompt (same for generate, edit, document)."""
+    return SYSTEM_PROMPT

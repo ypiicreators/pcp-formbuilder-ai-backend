@@ -27,7 +27,10 @@ from enum import Enum
 from typing import Any
 
 from app.config import get_settings
-from app.core.change_set import _loads_tolerant  # fence-tolerant JSON parse
+from app.core.change_set import (  # fence-tolerant JSON parse
+    _loads_tolerant,
+    coerce_form_column_types,
+)
 from app.kb.binder import bind_kb_to_form
 from app.kb.identity import apply_kb_field_ids
 from app.kb.loader import fetch_live_kb
@@ -69,7 +72,7 @@ async def run_generate_flow(
     kb_snapshot = await fetch_live_kb()
     kb_block = build_kb_prompt_block(kb_snapshot, description, mode="generate")
 
-    system_prompt = get_system_prompt(description, mode="generate")
+    system_prompt = get_system_prompt()
     user_prompt = build_nl_prompt(description)
     if kb_block:
         user_prompt = f"{user_prompt}\n\n{kb_block}"
@@ -106,8 +109,6 @@ async def run_generate_flow(
             return GenerateResult(
                 status=GenerateStatus.PROPOSAL, form=outcome.form, warnings=outcome.warnings
             )
-        if outcome.errors == last_errors:
-            break
         last_errors = outcome.errors
 
     return GenerateResult(status=GenerateStatus.FAILED, errors=last_errors)
@@ -138,6 +139,7 @@ def _parse_and_validate(
         return _Outcome(ok=False, errors=["output must be a form object with a 'sections' array"])
 
     form = _strip_metadata(obj)
+    coerce_form_column_types(form)
     kb_warnings: list[str] = []
     if kb_identity:
         # KB-pinned ids (e.g. applying_for_yourself) must be in place before the
