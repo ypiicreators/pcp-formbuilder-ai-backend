@@ -38,11 +38,21 @@ def build_kb_prompt_block(
 
     lines = [
         "PUBLISHED KNOWLEDGE BASE (mandatory — overrides generic guesses):",
-        "When a rule or API below applies, follow it exactly. For API-backed dropdowns",
-        'use "datasource" from the entry — never invent static "options". Set',
-        '"kbKey" on the field to the entry key (e.g. geo.district_api).',
-        "",
     ]
+    if mode != "edit":
+        lines.extend(
+            [
+                "When a rule or API below applies, follow it exactly. For API-backed dropdowns",
+                'use "datasource" from the entry — never invent static "options". Set',
+                '"kbKey" on the field to the entry key (e.g. geo.district_api).',
+            ]
+        )
+    else:
+        lines.append(
+            "Follow these policies. Do not change datasources, options, or validators "
+            "on fields the instruction did not name."
+        )
+    lines.append("")
 
     for e in picked:
         kind = e.get("kind")

@@ -108,3 +108,49 @@ def test_unresolved_parent_skips_binding():
     bound, warnings = bind_kb_to_form(form, entries, "")
     assert bound["sections"][0]["fields"][0].get("datasource") is None
     assert warnings == []
+
+
+def test_only_field_ids_skips_other_matches():
+    entries = [
+        {
+            "key": "geo.district_api",
+            "kind": "api_endpoint",
+            "title": "District",
+            "body": "",
+            "appliesTo": {"keywords": ["district"], "fieldTypes": ["select"], "modes": []},
+            "payload": {
+                "url": "api/um/GeoUnit/GetGeoUnitDList",
+                "method": "POST",
+                "payload": {"parentId": "{state}"},
+            },
+        }
+    ]
+    form = {
+        "sections": [
+            {
+                "id": "sec1",
+                "fields": [
+                    {"id": "state", "type": "select", "label": {"en": "State"}},
+                    {
+                        "id": "district",
+                        "type": "select",
+                        "label": {"en": "District"},
+                        "options": [{"value": 1, "label": {"en": "A"}}],
+                    },
+                    {
+                        "id": "new_district",
+                        "type": "select",
+                        "label": {"en": "District 2"},
+                    },
+                ],
+            }
+        ]
+    }
+    bound, warnings = bind_kb_to_form(
+        form, entries, "", only_field_ids={"new_district"}
+    )
+    fields = bound["sections"][0]["fields"]
+    assert fields[1].get("datasource") is None
+    assert "options" in fields[1]
+    assert fields[2].get("datasource") is not None
+    assert any("new_district" in w for w in warnings)

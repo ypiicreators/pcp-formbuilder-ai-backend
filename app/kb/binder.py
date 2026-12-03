@@ -112,9 +112,17 @@ def bind_kb_to_form(
     form: dict[str, Any],
     entries: list[dict[str, Any]],
     user_text: str,
+    *,
+    only_field_ids: set[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Merge templates and datasources from KB; returns (form, warnings)."""
+    """Merge templates and datasources from KB; returns (form, warnings).
+
+    `only_field_ids`: if a set (including empty), bind only those field ids.
+    `None` means every matching field (generate / document / follow-up insert).
+    """
     if not entries:
+        return form, []
+    if only_field_ids is not None and not only_field_ids:
         return form, []
 
     text_l = (user_text or "").lower()
@@ -123,6 +131,9 @@ def bind_kb_to_form(
     templates = [e for e in entries if e.get("kind") == "template" and e.get("payload")]
 
     for field in _walk_fields(form):
+        fid = str(field.get("id") or "")
+        if only_field_ids is not None and fid not in only_field_ids:
+            continue
         ftype = field.get("type")
         for entry in apis:
             if not field_matches_entry(field, entry, text_l):

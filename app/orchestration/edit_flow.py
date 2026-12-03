@@ -28,6 +28,7 @@ Async because providers do network I/O.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field as dc_field
 from enum import Enum
 from typing import Any
@@ -35,6 +36,8 @@ from typing import Any
 from app.config import get_settings
 from app.core.change_set import (
     ApplyResult,
+    Op,
+    OpType,
     apply_change_set,
     build_diff,
     diff_to_dicts,
@@ -42,8 +45,7 @@ from app.core.change_set import (
     parse_change_set,
 )
 from app.core.context_selector import ContextLevel, select_context, select_context_for_ids
-from app.core.change_set import Op  # noqa: F401  (re-exported for typing clarity)
-from app.kb.binder import bind_kb_to_form
+from app.kb.binder import _walk_fields, bind_kb_to_form
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import build_kb_prompt_block
 from app.prompts.system_prompt import get_system_prompt
@@ -115,11 +117,15 @@ async def run_edit_flow(
                 context_level=selection.level.value,
             )
 
+    keep_field_ids = _keep_field_ids_for_edit(
+        form, instruction, target_field_ids, selection.target_ids
+    )
+
     kb_snapshot = await fetch_live_kb()
     kb_block = build_kb_prompt_block(kb_snapshot, instruction, mode="edit")
 
     # --- 2. First LLM call ------------------------------------------------
-    system_prompt = get_system_prompt()
+    system_prompt = get_system_prompt(instruction, mode="edit", form=form)
     user_prompt = build_edit_prompt(
         selection.context or {}, instruction, target_field_ids=target_field_ids
     )
@@ -137,7 +143,12 @@ async def run_edit_flow(
 
     # --- 3. Parse + apply + validate (deterministic) ----------------------
     outcome = _parse_apply_validate(
-        form, raw, kb_snapshot=kb_snapshot, user_text=instruction
+        form,
+        raw,
+        kb_snapshot=kb_snapshot,
+        user_text=instruction,
+        target_field_ids=target_field_ids,
+        keep_field_ids=keep_field_ids,
     )
     if outcome.ok:
         return _finalize(form, outcome.updated, outcome.warnings, selection.level.value)
@@ -158,12 +169,19 @@ async def run_edit_flow(
                 context_level=selection.level.value,
             )
         outcome = _parse_apply_validate(
-            form, last_raw, kb_snapshot=kb_snapshot, user_text=instruction
+            form,
+            last_raw,
+            kb_snapshot=kb_snapshot,
+            user_text=instruction,
+            target_field_ids=target_field_ids,
+            keep_field_ids=keep_field_ids,
         )
         if outcome.ok:
             return _finalize(
                 form, outcome.updated, outcome.warnings, selection.level.value
             )
+        if outcome.errors == last_errors:
+            break
         last_errors = outcome.errors
 
     # --- 5. Repair budget exhausted --------------------------------------
@@ -186,29 +204,132 @@ class _StepOutcome:
     errors: list[str] = dc_field(default_factory=list)
 
 
+def _new_field_ids(ops: list[Op]) -> set[str]:
+    """Field ids introduced this turn (bind KB onto these only)."""
+    ids: set[str] = set()
+    for op in ops:
+        if op.type is OpType.ADD_FIELD and op.field_id:
+            ids.add(op.field_id)
+        elif op.type is OpType.ADD_COLUMN and op.field_id:
+            ids.add(op.field_id)
+    return ids
+
+
+def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]:
+    """Drop ops that touch existing fields outside `keep_field_ids`."""
+    if not keep_field_ids:
+        return ops
+    kept: list[Op] = []
+    for op in ops:
+        if op.type in (OpType.ADD_FIELD, OpType.ADD_SECTION):
+            kept.append(op)
+            continue
+        if op.type is OpType.ADD_COLUMN:
+            if op.table_id in keep_field_ids or op.field_id in keep_field_ids:
+                kept.append(op)
+            continue
+        if op.field_id:
+            if op.field_id in keep_field_ids:
+                kept.append(op)
+            continue
+        if op.table_id and op.table_id in keep_field_ids:
+            kept.append(op)
+    return kept if kept else ops
+
+
+_TYPE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("api_trigger", ("api trigger", "api_trigger", "apitrigger")),
+)
+
+
+def _unique_type_field_ids(form: dict[str, Any], instruction: str) -> set[str]:
+    """If the prompt names a field type that exists once on the form, that id."""
+    text = (instruction or "").lower()
+    for field_type, phrases in _TYPE_HINTS:
+        if not any(p in text for p in phrases):
+            continue
+        ids = [
+            str(f.get("id"))
+            for f in _walk_fields(form)
+            if f.get("type") == field_type and f.get("id")
+        ]
+        if len(ids) == 1:
+            return {ids[0]}
+    return set()
+
+
+def _keep_field_ids_for_edit(
+    form: dict[str, Any],
+    instruction: str,
+    target_field_ids: list[str] | None,
+    context_target_ids: list[str] | None,
+) -> set[str]:
+    if target_field_ids:
+        return {t for t in target_field_ids if t}
+    if context_target_ids:
+        return {t for t in context_target_ids if t}
+    return _unique_type_field_ids(form, instruction)
+
+
+def _restore_other_fields(
+    original: dict[str, Any],
+    updated: dict[str, Any],
+    keep_ids: set[str],
+) -> None:
+    """Put imported field JSON back for every id we were not allowed to edit."""
+    if not keep_ids:
+        return
+    orig = {
+        str(f.get("id")): f for f in _walk_fields(original) if f.get("id")
+    }
+    for field in _walk_fields(updated):
+        fid = str(field.get("id") or "")
+        if not fid or fid in keep_ids:
+            continue
+        prev = orig.get(fid)
+        if not prev:
+            continue
+        field.clear()
+        field.update(copy.deepcopy(prev))
+
+
 def _parse_apply_validate(
     form: dict[str, Any],
     raw: str,
     *,
     kb_snapshot: list | None = None,
     user_text: str = "",
+    target_field_ids: list[str] | None = None,
+    keep_field_ids: set[str] | None = None,
 ) -> _StepOutcome:
     """
     Turn raw LLM text into an applied+validated form, or a list of errors the
     repair prompt can act on. Pure/deterministic.
+
+    KB templates/APIs bind only onto fields this change-set *created*, never
+    the rest of an imported form (property-only edits skip bind entirely).
     """
     parsed = parse_change_set(raw)
     if not parsed.ok:
         return _StepOutcome(ok=False, errors=[f"change-set: {e}" for e in parsed.errors])
 
-    applied: ApplyResult = apply_change_set(form, parsed.ops)
+    keep = set(keep_field_ids or ())
+    if target_field_ids:
+        keep.update(t for t in target_field_ids if t)
+    ops = _ops_for_targets(parsed.ops, keep or None)
+    applied: ApplyResult = apply_change_set(form, ops)
     if not applied.ok:
         return _StepOutcome(ok=False, errors=[f"apply: {e}" for e in applied.errors])
 
     bound = applied.form
+    if keep:
+        _restore_other_fields(form, bound, keep)
     kb_warnings: list[str] = []
-    if kb_snapshot:
-        bound, kb_warnings = bind_kb_to_form(bound, kb_snapshot, user_text)
+    new_ids = _new_field_ids(ops)
+    if kb_snapshot and new_ids:
+        bound, kb_warnings = bind_kb_to_form(
+            bound, kb_snapshot, user_text, only_field_ids=new_ids
+        )
 
     result = validate_form(bound)
     if not result.ok:

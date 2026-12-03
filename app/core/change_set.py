@@ -220,6 +220,34 @@ def _loads_tolerant(text: str) -> tuple[Any, str]:
     return None, "change-set contained no JSON"
 
 
+def _set_prop_as_add_field(raw: dict, fid: str) -> Op | None:
+    """
+    `{ op: setProp, fieldId, value: { type, label, options } }` with no
+    `property` is the model stuffing a new field into setProp. Treat as addField.
+    """
+    val = raw.get("value")
+    if not isinstance(val, dict):
+        return None
+    looks_like_field = any(k in val for k in ("type", "label", "options", "id"))
+    if not looks_like_field:
+        return None
+    newf = copy.deepcopy(val)
+    if not newf.get("id"):
+        newf["id"] = fid
+    raw_type = str(newf.get("type") or "").strip().lower()
+    if raw_type in _TYPE_ALIASES:
+        newf["type"] = _TYPE_ALIASES[raw_type]
+    elif not raw_type:
+        newf["type"] = "select" if newf.get("options") else "text"
+    return Op(
+        type=OpType.ADD_FIELD,
+        section_id=str(raw.get("sectionId") or ""),
+        field_id=str(newf["id"]),
+        value=newf,
+        raw=raw,
+    )
+
+
 def _parse_one(op_type: OpType, raw: dict, i: int) -> tuple[Op | None, str]:
     """Shape-check a single op and build the Op, or return an error string."""
     fid = raw.get("fieldId", "")
@@ -228,6 +256,15 @@ def _parse_one(op_type: OpType, raw: dict, i: int) -> tuple[Op | None, str]:
     if op_type in (OpType.SET_PROP, OpType.UNSET_PROP):
         if not fid:
             return None, f"op[{i}] {op_type.value} requires 'fieldId'"
+        if not prop:
+            prop = str(raw.get("prop") or raw.get("name") or raw.get("key") or "")
+        if not prop and op_type is OpType.SET_PROP:
+            rewritten = _set_prop_as_add_field(raw, fid)
+            if rewritten is not None:
+                return rewritten, ""
+            val = raw.get("value")
+            if isinstance(val, list):
+                prop = "options"
         if not prop:
             return None, f"op[{i}] {op_type.value} requires 'property'"
         if prop in PROTECTED_FIELD_PROPS:
@@ -405,6 +442,25 @@ def apply_change_set(form: dict[str, Any], ops: list[Op]) -> ApplyResult:
     errors: list[str] = []
     applied: list[str] = []
 
+    # Models often emit setProp/addOption on a new id (e.g. "add gender dropdown")
+    # instead of addField. Promote those into addField before validation.
+    ops = _promote_unknown_field_ops(working, ops)
+    default_sec = _last_section_id(working)
+    if default_sec:
+        for op in ops:
+            if op.type is OpType.ADD_FIELD and not op.section_id:
+                op.section_id = default_sec
+    for op in ops:
+        if op.type is not OpType.ADD_FIELD or not isinstance(op.value, dict):
+            continue
+        raw_type = str(op.value.get("type") or "").strip().lower()
+        if raw_type in _TYPE_ALIASES:
+            op.value["type"] = _TYPE_ALIASES[raw_type]
+        if op.value.get("type") in ("select", "multiselect", "radio") and isinstance(
+            op.value.get("options"), list
+        ):
+            op.value["options"] = _integer_static_options(op.value["options"])
+
     # First pass: validate all ops against the ORIGINAL state so we can bail
     # before mutating. addField / addColumn ids are excluded from the
     # "must exist" check so later setColumnProp can target a column added
@@ -557,6 +613,147 @@ def _validate_op_targets(
             return f"addColumn id '{op.field_id}' already exists on '{op.table_id}'"
 
     return ""
+
+
+#: LLM sometimes uses informal type names for a new select.
+_TYPE_ALIASES = {
+    "dropdown": "select",
+    "drop-down": "select",
+    "drop_down": "select",
+    "picklist": "select",
+    "combo": "select",
+    "combobox": "select",
+}
+
+
+def _last_section_id(form: dict[str, Any]) -> str:
+    for section in reversed(form.get("sections") or []):
+        if isinstance(section, dict) and section.get("id"):
+            return str(section["id"])
+    return ""
+
+
+def _promote_unknown_field_ops(form: dict[str, Any], ops: list[Op]) -> list[Op]:
+    """
+    Turn setProp/addOption on a missing field id into addField.
+
+    "Add gender dropdown" often comes back as setProp on `gender` with no
+    addField. That used to 422; we create the field on the last section instead.
+    """
+    if not ops:
+        return ops
+    index = build_index(form)
+    existing = index.all_field_ids()
+    pending_add = {op.field_id for op in ops if op.type is OpType.ADD_FIELD and op.field_id}
+
+    unknown: list[str] = []
+    seen: set[str] = set()
+    for op in ops:
+        if op.type not in (
+            OpType.SET_PROP,
+            OpType.UNSET_PROP,
+            OpType.ADD_OPTION,
+            OpType.REMOVE_OPTION,
+        ):
+            continue
+        fid = op.field_id
+        if not fid or fid in existing or fid in pending_add or fid in seen:
+            continue
+        seen.add(fid)
+        unknown.append(fid)
+
+    if not unknown:
+        return ops
+
+    section_id = _last_section_id(form)
+    if not section_id:
+        return ops
+
+    absorbed: set[int] = set()
+    created: list[Op] = []
+    for fid in unknown:
+        field: dict[str, Any] = {"id": fid}
+        extra_options: list[Any] = []
+        for op in ops:
+            if op.field_id != fid:
+                continue
+            if op.type is OpType.SET_PROP:
+                if op.property in ("id", "") or op.property in PROTECTED_FIELD_PROPS:
+                    absorbed.add(id(op))
+                    continue
+                field[op.property] = copy.deepcopy(op.value)
+                absorbed.add(id(op))
+            elif op.type is OpType.ADD_OPTION:
+                if isinstance(op.value, dict):
+                    extra_options.append(copy.deepcopy(op.value))
+                absorbed.add(id(op))
+            elif op.type in (OpType.UNSET_PROP, OpType.REMOVE_OPTION):
+                absorbed.add(id(op))
+        if extra_options:
+            existing_opts = field.get("options")
+            merged = list(existing_opts) if isinstance(existing_opts, list) else []
+            merged.extend(extra_options)
+            field["options"] = merged
+        raw_type = str(field.get("type") or "").strip().lower()
+        if raw_type in _TYPE_ALIASES:
+            field["type"] = _TYPE_ALIASES[raw_type]
+        elif not raw_type:
+            field["type"] = "select" if field.get("options") else "text"
+        if not isinstance(field.get("label"), dict) or not field["label"].get("en"):
+            field["label"] = {"en": fid.replace("_", " ").title()}
+        if field.get("type") in ("select", "multiselect", "radio") and isinstance(
+            field.get("options"), list
+        ):
+            field["options"] = _integer_static_options(field["options"])
+        created.append(
+            Op(
+                type=OpType.ADD_FIELD,
+                section_id=section_id,
+                field_id=fid,
+                value=field,
+            )
+        )
+
+    rest = [op for op in ops if id(op) not in absorbed]
+    return created + rest
+
+
+def _integer_static_options(options: list[Any]) -> list[Any]:
+    """Static select values must be integers (or YES/NO); strings become 1, 2, 3."""
+    out: list[Any] = []
+    next_int = 1
+    used: set[int] = set()
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        item = copy.deepcopy(opt)
+        val = item.get("value")
+        if isinstance(val, bool):
+            out.append(item)
+            continue
+        if isinstance(val, int):
+            used.add(val)
+            out.append(item)
+            continue
+        if isinstance(val, str):
+            s = val.strip()
+            if s.upper() in {"YES", "NO"}:
+                item["value"] = s.upper()
+                out.append(item)
+                continue
+            if s.isdigit():
+                n = int(s)
+                item["value"] = n
+                used.add(n)
+                out.append(item)
+                continue
+        while next_int in used:
+            next_int += 1
+        item["value"] = next_int
+        used.add(next_int)
+        next_int += 1
+        out.append(item)
+    return out
 
 
 def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:

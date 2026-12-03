@@ -35,8 +35,9 @@ class Settings(BaseSettings):
     # azure_openai | openai | anthropic | bedrock | ollama | ...
     llm_provider: str = "anthropic"
 
-    # Bounded repair loop: max number of repair attempts before bailing out.
-    max_repair_attempts: int = 2
+    # Bounded repair loop: max extra LLM calls after the first failure.
+    # 1 = one retry (typical JSON/apply fix). 2 triples cost when both fail.
+    max_repair_attempts: int = 1
 
     # When True, generate-mode rejects vague prompts (no fields/service named)
     # and asks the admin for detail instead of inventing a default form.

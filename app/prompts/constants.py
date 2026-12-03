@@ -1215,17 +1215,28 @@ def _field_types_needing_feature_note() -> None:
     """No-op anchor for docs; feature<->type mapping lives in FEATURE_CONTRACTS."""
 
 
-def render_feature_contracts() -> str:
+def render_feature_contracts(names: list[str] | None = None) -> str:
     """
     Render FEATURE_CONTRACTS as a readable prompt section: for each feature, its
     summary, exact properties, a CORRECT JSON example, and the WRONG shapes to
     avoid. Kept here (next to the data) so the prompt and validator share one
     source of truth.
+
+    `names` limits which chapters are rendered (same order as FEATURE_CONTRACTS).
+    Unknown names are ignored; an empty match falls back to all chapters so a
+    bad filter cannot silently strip the manual.
     """
     import json
 
+    feats = FEATURE_CONTRACTS
+    if names:
+        wanted = set(names)
+        filtered = [f for f in FEATURE_CONTRACTS if f["name"] in wanted]
+        if filtered:
+            feats = filtered
+
     blocks: list[str] = []
-    for feat in FEATURE_CONTRACTS:
+    for feat in feats:
         lines = [f"### {feat['name']}", feat["summary"], "", "Properties:"]
         for prop, meaning in feat["properties"].items():
             lines.append(f'  - "{prop}": {meaning}')

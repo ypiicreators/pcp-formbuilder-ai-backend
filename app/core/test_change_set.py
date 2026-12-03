@@ -322,3 +322,63 @@ def test_set_prop_autofill_when_static_default():
         "value": "true",
         "source": {"type": "static", "value": "test schme 8"},
     }
+
+
+def test_set_prop_unknown_field_becomes_add_field():
+    """'Add gender dropdown' as setProp on a missing id → addField on last section."""
+    parsed = parse_change_set(
+        [
+            {"op": "setProp", "fieldId": "gender", "property": "type", "value": "dropdown"},
+            {
+                "op": "setProp",
+                "fieldId": "gender",
+                "property": "label",
+                "value": {"en": "Gender"},
+            },
+            {
+                "op": "setProp",
+                "fieldId": "gender",
+                "property": "options",
+                "value": [
+                    {"value": "M", "label": {"en": "Male"}},
+                    {"value": "F", "label": {"en": "Female"}},
+                ],
+            },
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(_form(), parsed.ops)
+    assert applied.ok, applied.errors
+    fields = applied.form["sections"][1]["fields"]
+    gender = next(f for f in fields if f["id"] == "gender")
+    assert gender["type"] == "select"
+    assert gender["label"]["en"] == "Gender"
+    assert [o["value"] for o in gender["options"]] == [1, 2]
+    assert fields[0]["id"] == "scheme_name"
+
+
+def test_set_prop_whole_field_value_becomes_add_field():
+    """setProp with no property and value={type,label,options} → addField."""
+    parsed = parse_change_set(
+        [
+            {
+                "op": "setProp",
+                "fieldId": "gender",
+                "value": {
+                    "type": "dropdown",
+                    "label": {"en": "Gender"},
+                    "options": [
+                        {"value": "MALE", "label": {"en": "Male"}},
+                        {"value": "FEMALE", "label": {"en": "Female"}},
+                    ],
+                },
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    assert parsed.ops[0].type.value == "addField"
+    applied = apply_change_set(_form(), parsed.ops)
+    assert applied.ok, applied.errors
+    gender = next(f for f in applied.form["sections"][1]["fields"] if f["id"] == "gender")
+    assert gender["type"] == "select"
+    assert [o["value"] for o in gender["options"]] == [1, 2]

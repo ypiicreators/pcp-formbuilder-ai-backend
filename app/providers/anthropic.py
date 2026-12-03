@@ -26,6 +26,7 @@ import time
 import httpx
 
 from app.core.doc_trace import stage
+from app.prompts.system_prompt import CONTRACTS_HEADER
 from app.providers.base import Attachment, LLMError, LLMProvider
 
 logger = logging.getLogger("app.providers.anthropic")
@@ -65,6 +66,7 @@ class AnthropicProvider(LLMProvider):
         temperature: float | None = None,
         timeout_seconds: float = 90.0,
         max_retries: int = 2,
+        prompt_cache: bool = True,  # always on in production; tests may pass False
     ) -> None:
         if not api_key:
             raise LLMError(
@@ -79,6 +81,7 @@ class AnthropicProvider(LLMProvider):
         self._temperature = temperature
         self._timeout = timeout_seconds
         self._max_retries = max_retries
+        self._prompt_cache = prompt_cache
 
     @property
     def _url(self) -> str:
@@ -113,6 +116,10 @@ class AnthropicProvider(LLMProvider):
             info.update(
                 input_tokens=usage.get("input_tokens", "?"),
                 output_tokens=usage.get("output_tokens", "?"),
+                cache_creation_input_tokens=usage.get(
+                    "cache_creation_input_tokens", 0
+                ),
+                cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
                 stop_reason=stop,
             )
             if stop == "max_tokens":
@@ -221,6 +228,10 @@ class AnthropicProvider(LLMProvider):
                     ),
                     input_tokens=meta.get("input_tokens", "?"),
                     output_tokens=meta.get("output_tokens", "?"),
+                    cache_creation_input_tokens=meta.get(
+                        "cache_creation_input_tokens", 0
+                    ),
+                    cache_read_input_tokens=meta.get("cache_read_input_tokens", 0),
                     stop_reason=meta.get("stop_reason"),
                 )
 
@@ -248,6 +259,12 @@ class AnthropicProvider(LLMProvider):
             usage = (evt.get("message") or {}).get("usage") or {}
             if "input_tokens" in usage:
                 out["input_tokens"] = usage["input_tokens"]
+            if "cache_creation_input_tokens" in usage:
+                out["cache_creation_input_tokens"] = usage[
+                    "cache_creation_input_tokens"
+                ]
+            if "cache_read_input_tokens" in usage:
+                out["cache_read_input_tokens"] = usage["cache_read_input_tokens"]
         elif kind == "message_delta":
             usage = evt.get("usage") or {}
             if "output_tokens" in usage:
@@ -310,7 +327,7 @@ class AnthropicProvider(LLMProvider):
             "model": self._model,
             "max_tokens": max_tokens if max_tokens is not None else self._max_tokens,
             # Anthropic takes `system` as a top-level field, not a message.
-            "system": system_prompt,
+            "system": self._system_payload(system_prompt),
             "messages": [
                 {"role": "user", "content": user_content},
             ],
@@ -320,6 +337,28 @@ class AnthropicProvider(LLMProvider):
         if self._temperature is not None:
             payload["temperature"] = self._temperature
         return payload
+
+    def _system_payload(self, system_prompt: str) -> str | list[dict]:
+        """
+        Mark the system prefix as Anthropic prompt-cacheable.
+
+        Form-AI prompts split into a stable core + FEATURE CONTRACTS so the core
+        can hit cache even when contract chapters differ. Other system strings
+        (workflow, spec extract) are cached as a single block.
+        """
+        if not self._prompt_cache or not (system_prompt or "").strip():
+            return system_prompt
+        marker = CONTRACTS_HEADER
+        idx = system_prompt.find(marker)
+        cache = {"type": "ephemeral"}
+        if idx > 0:
+            core = system_prompt[:idx].rstrip()
+            rest = system_prompt[idx:].strip()
+            return [
+                {"type": "text", "text": core, "cache_control": cache},
+                {"type": "text", "text": rest, "cache_control": cache},
+            ]
+        return [{"type": "text", "text": system_prompt, "cache_control": cache}]
 
     def _build_headers(self) -> dict:
         return {

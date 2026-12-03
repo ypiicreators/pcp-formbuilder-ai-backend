@@ -10,6 +10,8 @@ single source of truth shared with the validation layer. This keeps the prompt
 and the validator from drifting apart.
 """
 
+from typing import Any
+
 from app.prompts.constants import (
     ALLOWED_FIELD_TYPES,
     ALLOWED_TABLE_COLUMN_TYPES,
@@ -21,6 +23,12 @@ from app.prompts.constants import (
     PINCODE_REGEX,
     render_feature_contracts,
 )
+from app.prompts.contract_select import all_contract_names, select_contract_names
+
+#: Split marker for Anthropic prompt caching (core prefix vs feature chapters).
+CONTRACTS_HEADER = (
+    "FEATURE CONTRACTS (use these EXACT property names + shapes; copy the examples):"
+)
 
 
 def _wrap(items: list[str], per_line: int = 6) -> str:
@@ -31,12 +39,11 @@ def _wrap(items: list[str], per_line: int = 6) -> str:
     return "\n".join(lines)
 
 
-def build_system_prompt() -> str:
-    """Assemble the shared system prompt from the schema constants."""
+def build_core_system_prompt() -> str:
+    """Schema + hard rules only (no FEATURE CONTRACT worked examples)."""
     field_types = _wrap(ALLOWED_FIELD_TYPES)
     validator_types = _wrap(ALLOWED_VALIDATOR_TYPES)
     table_column_types = _wrap(ALLOWED_TABLE_COLUMN_TYPES)
-    feature_contracts = render_feature_contracts()
 
     return f"""\
 You are a form-configuration generator for a government services (PCP) Form
@@ -228,17 +235,40 @@ HARD RULES:
     form_field datasource / file OCR / api_trigger, to a TableColumn).
     Do NOT invent a field type for a feature, and do NOT rename these properties.
     Every field or column id referenced by a feature MUST exist in the form.
-
-FEATURE CONTRACTS (use these EXACT property names + shapes; copy the examples):
-
-{feature_contracts}
 """
 
 
-# Built once at import time; the value is stable for the process lifetime.
+def build_system_prompt(feature_contracts: str | None = None) -> str:
+    """Assemble the system prompt from the schema constants + contract chapters."""
+    contracts = (
+        feature_contracts if feature_contracts is not None else render_feature_contracts()
+    )
+    return (
+        f"{build_core_system_prompt()}\n\n{CONTRACTS_HEADER}\n\n{contracts}"
+    )
+
+
+# Built once at import time; the full text is used when selection is skipped.
+CORE_SYSTEM_PROMPT: str = build_core_system_prompt()
 SYSTEM_PROMPT: str = build_system_prompt()
 
 
-def get_system_prompt() -> str:
-    """Return the shared system prompt."""
-    return SYSTEM_PROMPT
+def get_system_prompt(
+    user_text: str = "",
+    *,
+    mode: str = "full",
+    form: dict[str, Any] | None = None,
+) -> str:
+    """
+    Return the system prompt for this request.
+
+    `mode=full` / omitted user_text with default mode keeps the historic
+    all-contracts prompt (tests, document fallback). generate/edit may omit
+    unused contract chapters; the core schema is always included.
+    """
+    if mode in {"full", ""} and not user_text:
+        return SYSTEM_PROMPT
+    names = select_contract_names(user_text, mode=mode, form=form)
+    if len(names) >= len(all_contract_names()):
+        return SYSTEM_PROMPT
+    return build_system_prompt(render_feature_contracts(names))

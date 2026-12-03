@@ -69,7 +69,7 @@ async def run_generate_flow(
     kb_snapshot = await fetch_live_kb()
     kb_block = build_kb_prompt_block(kb_snapshot, description, mode="generate")
 
-    system_prompt = get_system_prompt()
+    system_prompt = get_system_prompt(description, mode="generate")
     user_prompt = build_nl_prompt(description)
     if kb_block:
         user_prompt = f"{user_prompt}\n\n{kb_block}"
@@ -106,6 +106,8 @@ async def run_generate_flow(
             return GenerateResult(
                 status=GenerateStatus.PROPOSAL, form=outcome.form, warnings=outcome.warnings
             )
+        if outcome.errors == last_errors:
+            break
         last_errors = outcome.errors
 
     return GenerateResult(status=GenerateStatus.FAILED, errors=last_errors)

@@ -48,3 +48,31 @@ def test_recommendation_and_bundle_are_skipped_for_prompts():
         entries, "add are you applying for yourself", mode="generate"
     )
     assert picked == []
+
+
+def test_edit_mode_skips_api_and_template_payloads():
+    entries = [
+        {
+            "key": "geo.district_api",
+            "kind": "api_endpoint",
+            "title": "Districts",
+            "appliesTo": {"modes": [], "fieldTypes": ["select"], "keywords": ["district"]},
+            "payload": {"url": "api/x"},
+        },
+        {
+            "key": "std.pincode",
+            "kind": "template",
+            "title": "PIN",
+            "appliesTo": {"modes": [], "fieldTypes": ["pincode"], "keywords": ["pin"]},
+            "payload": {"type": "pincode"},
+        },
+        {
+            "key": "policy.ok",
+            "kind": "policy",
+            "title": "Policy",
+            "appliesTo": {"modes": [], "fieldTypes": [], "keywords": []},
+            "body": "Use integer option values.",
+        },
+    ]
+    picked = select_kb_entries(entries, "district pin code", mode="edit")
+    assert [e["key"] for e in picked] == ["policy.ok"]

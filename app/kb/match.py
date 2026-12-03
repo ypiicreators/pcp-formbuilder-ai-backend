@@ -35,6 +35,11 @@ def select_kb_entries(
         # recommendation engine, not injected into the LLM prompt.
         if e.get("kind") in ("recommendation", "bundle"):
             continue
+        # Edit: policies only. API/template payloads in the prompt cause the
+        # model to restamp datasources/validators on every matching field.
+        # Bind still applies those entries onto *new* fields after addField.
+        if mode_key == "edit" and e.get("kind") in ("api_endpoint", "template"):
+            continue
         applies = e.get("appliesTo") or {}
         modes = applies.get("modes") or []
         if modes and mode_key not in modes:

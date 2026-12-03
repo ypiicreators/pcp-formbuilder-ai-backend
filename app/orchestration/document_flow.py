@@ -192,7 +192,7 @@ async def run_document_flow(
             kb=kb_ctx,
         )
 
-    system_prompt = get_system_prompt()
+    system_prompt = get_system_prompt(instruction or "", mode="document")
 
     # DOCX text path: no attachment, prompt carries the extracted text.
     if prepared.extracted_text is not None:
@@ -379,7 +379,7 @@ async def run_document_flow_stream(
             yield ("done", result.form or {})
         return
 
-    system_prompt = get_system_prompt()
+    system_prompt = get_system_prompt(instruction or "", mode="document")
 
     if prepared.extracted_text is not None:
         user_prompt = _with_kb(
