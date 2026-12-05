@@ -3,11 +3,9 @@
 import asyncio
 import io
 import json
-import re
 
 from docx import Document
 
-from app.kb.identity import rename_field_id
 from app.orchestration import document_flow
 from app.providers.base import LLMProvider
 
@@ -75,22 +73,21 @@ class _Model(LLMProvider):
 
     async def generate(self, system_prompt, user_prompt, attachments=None, *, max_tokens=None):
         self.prompts.append(user_prompt)
-        m = re.search(r'SKELETON \(preserve structure exactly\):\n"""\n(.*?)\n"""', user_prompt, re.S)
-        if m:
-            form = json.loads(m.group(1))
-            for sec in form["sections"]:
-                for f in sec["fields"]:
-                    for i, opt in enumerate(f.get("options") or []):
-                        if isinstance(opt, dict) and not isinstance(opt.get("value"), int):
-                            opt["value"] = i + 1
-            if self.ignore_kb_id:
-                form = rename_field_id(form, "applying_for_yourself", "are_you_applying_for_yourself")
-                for sec in form["sections"]:
-                    for f in sec["fields"]:
-                        if f["id"] == "relation_with_beneficiary":
-                            f["visibleWhen"] = {"are_you_applying_for_yourself": ["NO"]}
-            self._form = form
-        return json.dumps(self._form)
+        patch: dict = {"fields": {}}
+        if self.ignore_kb_id:
+            patch["fields"] = {
+                "applying_for_yourself": {"id": "are_you_applying_for_yourself"},
+                "relation_with_beneficiary": {
+                    "visibleWhen": {"applying_for_yourself": ["NO"]}
+                },
+            }
+        else:
+            patch["fields"] = {
+                "relation_with_beneficiary": {
+                    "visibleWhen": {"applying_for_yourself": ["NO"]}
+                },
+            }
+        return json.dumps(patch)
 
 
 POLICY = {
@@ -133,7 +130,7 @@ def test_kb_id_is_in_the_skeleton_the_model_receives_and_in_the_result(monkeypat
     assert fields["applying_for_yourself"]["type"] == "applying_for"
     assert [o["value"] for o in fields["applying_for_yourself"]["options"]] == ["YES", "NO"]
     # The model saw the KB id (so dependency text could be mapped onto it).
-    assert '"id": "applying_for_yourself"' in model.prompts[0].replace('":"', '": "')
+    assert "applying_for_yourself" in model.prompts[0]
 
 
 def test_safety_net_restores_kb_id_and_rewrites_references(monkeypatch):
@@ -147,7 +144,6 @@ def test_safety_net_restores_kb_id_and_rewrites_references(monkeypatch):
     assert fields["relation_with_beneficiary"]["visibleWhen"] == {
         "applying_for_yourself": ["NO"]
     }
-    assert any("renamed field" in w for w in result.warnings)
 
 
 def test_published_policy_without_payload_still_overrides_document_radio(monkeypatch):
@@ -158,4 +154,4 @@ def test_published_policy_without_payload_still_overrides_document_radio(monkeyp
     fields = _fields(result)
     assert fields["applying_for_yourself"]["type"] == "applying_for"
     assert "are_you_applying_for_yourself" not in fields
-    assert '"id": "applying_for_yourself"' in model.prompts[0].replace('":"', '": "')
+    assert "applying_for_yourself" in model.prompts[0]

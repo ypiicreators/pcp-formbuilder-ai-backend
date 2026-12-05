@@ -38,7 +38,8 @@ _STOPWORDS = frozenset({
     "remove", "this", "that", "is", "be", "as", "it", "and", "or", "with",
     "value", "values", "option", "options", "label", "when", "if", "hidden",
     "visible", "show", "hide", "enable", "disable", "readonly", "not",
-    "non", "optional", "unrequired",
+    "non", "optional", "unrequired", "also", "additionally",
+    "kindly", "json",
 })
 
 #: Phrases that signal the admin wants EVERY match.
@@ -56,6 +57,7 @@ _TOKEN_ALIASES = {
     "licences": "licenses",
     "feild": "field",
     "feilds": "fields",
+    "kyc": "ekyc",
 }
 
 

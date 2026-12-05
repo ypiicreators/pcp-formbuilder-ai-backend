@@ -3,6 +3,7 @@
 from app.core.change_set import (
     apply_change_set,
     build_diff,
+    coerce_form_static_option_values,
     list_changed_ids,
     parse_change_set,
 )
@@ -491,3 +492,56 @@ def test_set_column_prop_bool_value_becomes_set_required():
     assert parsed.ops[0].type.value == "setProp"
     assert parsed.ops[0].property == "required"
     assert parsed.ops[0].value is True
+
+
+def test_coerce_form_static_option_values_rewrites_strings_and_conditions():
+    form = {
+        "sections": [
+            {
+                "id": "s1",
+                "title": {"en": "A"},
+                "fields": [
+                    {
+                        "id": "gender",
+                        "type": "select",
+                        "label": {"en": "Gender"},
+                        "options": [
+                            {"value": "male", "label": {"en": "Male"}},
+                            {"value": "female", "label": {"en": "Female"}},
+                        ],
+                    },
+                    {
+                        "id": "notes",
+                        "type": "text",
+                        "label": {"en": "Notes"},
+                        "visibleWhen": {"gender": ["male"]},
+                    },
+                    {
+                        "id": "state",
+                        "type": "select",
+                        "label": {"en": "State"},
+                        "options": [{"value": "option_1", "label": {"en": "Option 1"}}],
+                    },
+                    {
+                        "id": "ok",
+                        "type": "radio",
+                        "label": {"en": "OK"},
+                        "options": [
+                            {"value": "YES", "label": {"en": "Yes"}},
+                            {"value": "NO", "label": {"en": "No"}},
+                        ],
+                    },
+                ],
+            }
+        ]
+    }
+    coerce_form_static_option_values(form)
+    gender = form["sections"][0]["fields"][0]
+    assert [o["value"] for o in gender["options"]] == [1, 2]
+    assert gender["options"][0]["label"]["en"] == "Male"
+    assert form["sections"][0]["fields"][1]["visibleWhen"] == {"gender": [1]}
+    assert form["sections"][0]["fields"][2]["options"][0]["value"] == 1
+    assert [o["value"] for o in form["sections"][0]["fields"][3]["options"]] == [
+        "YES",
+        "NO",
+    ]

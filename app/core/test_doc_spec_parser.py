@@ -1,6 +1,11 @@
 from pathlib import Path
 
 from app.core.document_convert import extract_docx_text
+from app.core.doc_chrome import (
+    ensure_live_capture_photos,
+    is_chrome_field_name,
+    is_photo_instruction,
+)
 from app.core.doc_spec_parser import (
     parse_field_spec_document,
     parse_numbered_field_spec,
@@ -103,18 +108,80 @@ Site Plan
 
 
 def test_titled_outline_without_tables():
+    """Untyped heading lists are not builder specs — extract-LLM handles them."""
     parsed = parse_field_spec_document(OUTLINE)
+    assert parsed is None
+
+
+def test_chrome_names_are_detected():
+    assert is_chrome_field_name("DD")
+    assert is_chrome_field_name("OR")
+    assert is_chrome_field_name("MM YYYY")
+    assert is_chrome_field_name("Size – 5 x 4.5 (Cm.)")
+    assert is_photo_instruction("Size – 5 x 4.5 (Cm.)")
+    assert not is_chrome_field_name("Date of Birth")
+    assert not is_chrome_field_name("Applicant Name")
+
+
+def test_photo_size_chrome_becomes_live_capture():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "BENEFICIARY DETAILS",
+                    "fields": [
+                        {"name": "Size – 5 x 4.5 (Cm.)", "type": "text"},
+                        {"name": "Name of Beneficiary", "type": "text"},
+                    ],
+                }
+            ]
+        }
+    )
     assert parsed is not None
-    assert [s.title for s in parsed.sections] == [
-        "Application Details",
-        "Service Details",
-        "Documents",
-    ]
-    assert [f.name for f in parsed.sections[1].fields] == [
-        "Nomenclature",
-        "Name of Company/Business",
-        "Business Address",
-    ]
+    names = [(f.name, f.field_type) for f in parsed.sections[0].fields]
+    assert ("Beneficiary Photo", "live_capture") in names
+    assert ("Name of Beneficiary", "text") in names
+    assert all(n != "Size – 5 x 4.5 (Cm.)" for n, _ in names)
+
+
+def test_source_photo_box_adds_live_capture_if_extract_skipped_it():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "BENEFICIARY DETAILS",
+                    "fields": [["Name of Beneficiary", "text"]],
+                }
+            ]
+        }
+    )
+    parsed = ensure_live_capture_photos(
+        parsed,
+        "BENEFICIARY COLOUR PHOTOGRAPH Size – 5 x 4.5 (Cm.) Name of Beneficiary",
+    )
+    assert parsed is not None
+    assert parsed.sections[0].fields[0].field_type == "live_capture"
+    assert parsed.sections[0].fields[0].name == "Beneficiary Photo"
+
+
+def test_citizen_application_outline_is_not_a_spec():
+    text = """\
+APPLICATION FORM – SURVIVING MEMBER CERTIFICATE
+1. e-DistrictRegistration Number :
+OR
+2. UID (AADHAAR) No :
+3. Name of Beneficiary : ___________________________________________
+7. Gender : Male Female Other
+8. Date of Birth :
+DD
+MM YYYY
+13. Details of continous residence in Delhi
+Continuous
+3 years
+14. Identity Proof of Beneficiary
+Aadhaar Card Passport
+"""
+    assert parse_field_spec_document(text) is None
 
 
 def test_numbered_outline_without_pipe_rows():
@@ -133,6 +200,42 @@ Father Name
     assert len(parsed.sections) == 3
     assert parsed.sections[1].fields[0].name == "Nomenclature"
     assert parsed.sections[1].fields[0].field_type == "select"
+
+
+def test_spec_from_object_accepts_compact_tuples():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "Personal",
+                    "fields": [["Full Name", "text"], ["DOB", "date"]],
+                }
+            ]
+        }
+    )
+    assert parsed is not None
+    assert [f.name for f in parsed.sections[0].fields] == ["Full Name", "DOB"]
+    assert parsed.sections[0].fields[1].field_type == "date"
+
+
+def test_spec_from_object_drops_chrome_fields():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "Beneficiary",
+                    "fields": [
+                        {"name": "Name of Beneficiary", "type": "text"},
+                        {"name": "DD", "type": "text"},
+                        {"name": "OR", "type": "text"},
+                    ],
+                }
+            ]
+        }
+    )
+    assert parsed is not None
+    names = [f.name for f in parsed.sections[0].fields]
+    assert names == ["Name of Beneficiary"]
 
 
 def test_spec_from_object_accepts_aliases():

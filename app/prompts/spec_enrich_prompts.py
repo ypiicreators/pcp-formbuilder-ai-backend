@@ -1,5 +1,5 @@
 """
-Compact prompts for spec skeleton -> dependency/autofill enrichment (low token budget).
+Compact prompts for spec skeleton -> field patches (low token budget).
 """
 
 from __future__ import annotations
@@ -11,30 +11,30 @@ from app.prompts.user_prompts import DEFAULT_DOC_INSTRUCTION
 
 
 def build_spec_enrich_system_prompt() -> str:
-    types = ", ".join(ALLOWED_FIELD_TYPES[:20]) + ", ... (use exact FieldType from skeleton)"
+    types = ", ".join(ALLOWED_FIELD_TYPES[:20]) + ", ... (use exact FieldType from NEED_ENRICH)"
     return f"""\
-You enrich an existing Form Builder JSON skeleton. Output JSON only, no markdown fences.
+You patch an existing Form Builder skeleton. Output JSON only, no markdown.
+
+Output MUST be:
+{{"fields":{{"<fieldId>":{{"options":[...],"visibleWhen":{{}}}}}}}}
 
 RULES:
-- Keep EVERY section and EVERY field from the skeleton (same ids, same count, same order).
-- Do NOT remove, merge, or rename sections or fields.
-- ADD only: visibleWhen, hiddenWhen, dependsOn, dependsOnAny, datasource, autofill/source
-  props (source, autoFillFormAadharEkyc, lockAfterAutoFill, options, file allowedTypes/maxSizeMB, etc.
-- Do NOT add field-level validators to implement cross-field rules — those live on the form root.
-- KEEP root crossFieldValidators from the skeleton unchanged (same ids, expressions, count).
-- Do NOT model cross-field validator rows as sections or fields.
-- KEEP transliteration / transliterationField already set on skeleton fields; do not remove.
-- KEEP required flags from the skeleton unless dependency text implies a change.
-- For select/radio/multiselect/applying_for: KEEP a non-empty options array; expand
-  placeholder options with sensible values from the dependency text or field label.
-- visibleWhen values MUST be arrays of option values; keys MUST be existing field ids.
-- Map dependency notes to the correct field ids in the skeleton.
+- Do NOT output sections, metadata, or a full form. Do NOT reprint unchanged fields.
+- Only include field ids listed in NEED_ENRICH. Extra ids are ignored.
+- Never change id or type. Python keeps the skeleton for everything else.
+- Allowed patch keys: options, visibleWhen, hiddenWhen, dependsOn, dependsOnAny,
+  datasource, kbKey, source, autoFillFormAadharEkyc, lockAfterAutoFill,
+  allowedTypes, maxSizeMB, required.
+- Do NOT add field-level validators for cross-field rules.
+- Static select/radio/multiselect option "value" MUST be integers 1, 2, 3, …
+  Labels stay English strings. YES/NO radios keep "YES"/"NO".
+- Do not invent static options for geo dropdowns (state/district/tehsil).
+- visibleWhen values MUST be arrays of option values; keys MUST be ids from
+  ALL_FIELD_IDS.
+- Map dependency notes onto those ids.
 - Allowed field types include: {types}
-- Use "en" labels; add "pa" only when the label already implies Punjabi.
-- If the user message contains a PUBLISHED KNOWLEDGE BASE section, it takes precedence over
-  the defaults above: follow its policies and standards, and for any field it covers use
-  its "datasource" (and set "kbKey") instead of static options, even where a rule above
-  says to keep options.
+- If PUBLISHED KNOWLEDGE BASE is present, use its datasource + kbKey instead of
+  static options for fields it covers.
 """
 
 
@@ -43,28 +43,49 @@ def build_spec_enrich_user_prompt(
     dependency_manifest: list[dict[str, str]],
     instruction: str | None,
     kb_block: str = "",
+    *,
+    need_fields: list[dict] | None = None,
+    all_ids: list[str] | None = None,
 ) -> str:
     admin = (instruction or "").strip() or DEFAULT_DOC_INSTRUCTION
-    skel_json = json.dumps(skeleton, ensure_ascii=False, indent=None)
-    manifest_json = json.dumps(dependency_manifest, ensure_ascii=False, indent=None)
+    compact = need_fields
+    if compact is None:
+        compact = []
+        for sec in skeleton.get("sections") or []:
+            for fld in sec.get("fields") or []:
+                if isinstance(fld, dict) and fld.get("id"):
+                    compact.append(
+                        {
+                            "id": fld["id"],
+                            "type": fld.get("type"),
+                            "label": (fld.get("label") or {}).get("en")
+                            if isinstance(fld.get("label"), dict)
+                            else fld.get("label"),
+                        }
+                    )
+    if all_ids is None:
+        all_ids = [str(f["id"]) for f in compact if f.get("id")]
     prompt = f"""\
-MODE: enrich_form_from_spec_skeleton
+MODE: patch_form_from_spec_skeleton
 
-Return the COMPLETE form object with all sections/fields from the skeleton, enriched.
+Return ONLY {{"fields":{{...}}}} patches. Do not reprint the form.
 
 ADMIN INSTRUCTION:
 \"\"\"
 {admin}
 \"\"\"
 
-SKELETON (preserve structure exactly):
+NEED_ENRICH (patch these only):
 \"\"\"
-{skel_json}
+{json.dumps(compact, ensure_ascii=False)}
 \"\"\"
+
+ALL_FIELD_IDS:
+{json.dumps(all_ids, ensure_ascii=False)}
 
 DEPENDENCY MANIFEST (apply to the fieldIds listed):
 \"\"\"
-{manifest_json}
+{json.dumps(dependency_manifest, ensure_ascii=False)}
 \"\"\"
 """
     if kb_block:
@@ -72,8 +93,25 @@ DEPENDENCY MANIFEST (apply to the fieldIds listed):
     return prompt
 
 
+def build_spec_repair_full_system_prompt() -> str:
+    """Repair still rewrites a complete form (already merged, usually small fixes)."""
+    types = ", ".join(ALLOWED_FIELD_TYPES[:20]) + ", ... (use exact FieldType from skeleton)"
+    return f"""\
+You repair an existing Form Builder JSON form. Output JSON only, no markdown fences.
+
+RULES:
+- Keep EVERY section and EVERY field (same ids, same count, same order).
+- Do NOT remove, merge, or rename sections or fields.
+- Fix only the listed validation errors.
+- Static select/radio/multiselect option "value" MUST be integers 1, 2, 3, …
+  YES/NO radios keep "YES"/"NO".
+- visibleWhen values MUST be arrays of option values; keys MUST be existing field ids.
+- Allowed field types include: {types}
+"""
+
+
 def build_spec_section_repair_system_prompt() -> str:
-    return build_spec_enrich_system_prompt()
+    return build_spec_repair_full_system_prompt()
 
 
 def build_spec_section_repair_user_prompt(

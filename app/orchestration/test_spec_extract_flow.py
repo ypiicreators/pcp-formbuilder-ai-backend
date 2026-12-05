@@ -36,6 +36,48 @@ class _SpecStub(LLMProvider):
         )
 
 
+class _TruncThenOk(_SpecStub):
+    def __init__(self):
+        self.calls = 0
+        self.caps: list = []
+
+    async def generate(self, system_prompt, user_prompt, attachments=None, *, max_tokens=None):
+        self.calls += 1
+        self.caps.append(max_tokens)
+        if self.calls == 1:
+            return "not json at all"
+        return await super().generate(system_prompt, user_prompt, attachments, max_tokens=max_tokens)
+
+
+def test_extract_retries_after_truncated_json():
+    provider = _TruncThenOk()
+    parsed = asyncio.run(
+        extract_spec_from_document(
+            provider,
+            extracted_text="not a pipe table at all",
+            instruction=None,
+        )
+    )
+    assert parsed is not None
+    assert provider.calls == 2
+    assert provider.caps[0] < provider.caps[1]
+    assert [s.title for s in parsed.sections] == [
+        "Application Details",
+        "Service Details",
+        "Documents",
+    ]
+
+
+def test_salvage_truncated_compact_json():
+    from app.orchestration.spec_extract_flow import _loads_spec_json
+
+    raw = '{"serviceName":null,"sections":[{"title":"A","fields":[["Name","text"],["Age"'
+    obj, err = _loads_spec_json(raw)
+    assert err == ""
+    assert obj["sections"][0]["title"] == "A"
+    assert obj["sections"][0]["fields"][0] == ["Name", "text"]
+
+
 def test_extract_spec_from_freeform_text():
     parsed = asyncio.run(
         extract_spec_from_document(

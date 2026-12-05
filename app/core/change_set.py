@@ -722,6 +722,58 @@ def coerce_form_column_types(form: dict[str, Any]) -> None:
                 col["type"] = coerce_column_type(col["type"])
 
 
+#: Select/radio/multiselect option values must be integers (or YES/NO).
+_STATIC_INT_OPTION_TYPES = frozenset({"select", "multiselect", "radio"})
+_CONDITION_KEYS = ("visibleWhen", "hiddenWhen", "disabledWhen")
+
+
+def coerce_form_static_option_values(form: dict[str, Any]) -> None:
+    """
+    In-place: rewrite string option values ('male', 'option_1') to 1, 2, 3.
+
+    Edit-mode already does this per-op. Generate/document enrich did not, so the
+    model was asked to regenerate the whole form when L2 rejected string values.
+    visibleWhen / hiddenWhen / disabledWhen entries that used the old strings are
+    rewritten to the new integers so conditions still match.
+    """
+    maps: dict[str, dict[Any, Any]] = {}
+    for field in _walk_fields(form):
+        if field.get("type") not in _STATIC_INT_OPTION_TYPES:
+            continue
+        if field.get("datasource"):
+            continue
+        options = field.get("options")
+        if not isinstance(options, list):
+            continue
+        coerced, mapping = _integer_static_options_with_map(options)
+        field["options"] = coerced
+        fid = field.get("id")
+        if fid and mapping:
+            maps[str(fid)] = mapping
+    if not maps:
+        return
+    for field in _walk_fields(form):
+        for key in _CONDITION_KEYS:
+            if key in field:
+                _remap_condition_values(field[key], maps)
+    for section in form.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        for key in _CONDITION_KEYS:
+            if key in section:
+                _remap_condition_values(section[key], maps)
+
+
+def _remap_condition_values(cond: Any, maps: dict[str, dict[Any, Any]]) -> None:
+    if not isinstance(cond, dict):
+        return
+    for ref_id, vals in cond.items():
+        remap = maps.get(str(ref_id))
+        if not remap or not isinstance(vals, list):
+            continue
+        cond[ref_id] = [remap[v] if v in remap else v for v in vals]
+
+
 def _last_section_id(form: dict[str, Any]) -> str:
     for section in reversed(form.get("sections") or []):
         if isinstance(section, dict) and section.get("id"):
@@ -816,7 +868,16 @@ def _promote_unknown_field_ops(form: dict[str, Any], ops: list[Op]) -> list[Op]:
 
 def _integer_static_options(options: list[Any]) -> list[Any]:
     """Static select values must be integers (or YES/NO); strings become 1, 2, 3."""
+    coerced, _ = _integer_static_options_with_map(options)
+    return coerced
+
+
+def _integer_static_options_with_map(
+    options: list[Any],
+) -> tuple[list[Any], dict[Any, Any]]:
+    """Like _integer_static_options, plus old-value → new-value for condition rewrite."""
     out: list[Any] = []
+    mapping: dict[Any, Any] = {}
     next_int = 1
     used: set[int] = set()
     for opt in options:
@@ -825,31 +886,36 @@ def _integer_static_options(options: list[Any]) -> list[Any]:
         item = copy.deepcopy(opt)
         val = item.get("value")
         if isinstance(val, bool):
+            mapping[val] = val
             out.append(item)
             continue
         if isinstance(val, int):
             used.add(val)
+            mapping[val] = val
             out.append(item)
             continue
         if isinstance(val, str):
             s = val.strip()
             if s.upper() in {"YES", "NO"}:
                 item["value"] = s.upper()
+                mapping[val] = item["value"]
                 out.append(item)
                 continue
             if s.isdigit():
                 n = int(s)
                 item["value"] = n
                 used.add(n)
+                mapping[val] = n
                 out.append(item)
                 continue
         while next_int in used:
             next_int += 1
         item["value"] = next_int
         used.add(next_int)
+        mapping[val] = next_int
         next_int += 1
         out.append(item)
-    return out
+    return out, mapping
 
 
 def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:

@@ -66,6 +66,12 @@ class Settings(BaseSettings):
 
     # Higher cap for one-shot spec enrich (skeleton + dependencies) only.
     doc_spec_enrich_max_tokens: int = 24000
+    # Repair only patches an already-large JSON; keep this below enrich.
+    doc_spec_repair_max_tokens: int = 8000
+    # Spec extract returns a compact field list. Retry uses the higher cap if
+    # the first call is truncated.
+    doc_spec_extract_max_tokens: int = 12000
+    doc_spec_extract_retry_max_tokens: int = 16000
 
     # Streamed enrich keeps bytes flowing, so the provider's per-read timeout cannot
     # fire on a long output. A failed streamed attempt goes straight to the section

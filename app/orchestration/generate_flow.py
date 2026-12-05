@@ -30,7 +30,9 @@ from app.config import get_settings
 from app.core.change_set import (  # fence-tolerant JSON parse
     _loads_tolerant,
     coerce_form_column_types,
+    coerce_form_static_option_values,
 )
+from app.core.form_autofix import ensure_form_l1_defaults
 from app.kb.binder import bind_kb_to_form
 from app.kb.identity import apply_kb_field_ids
 from app.kb.loader import fetch_live_kb
@@ -140,6 +142,8 @@ def _parse_and_validate(
 
     form = _strip_metadata(obj)
     coerce_form_column_types(form)
+    coerce_form_static_option_values(form)
+    ensure_form_l1_defaults(form)
     kb_warnings: list[str] = []
     if kb_identity:
         # KB-pinned ids (e.g. applying_for_yourself) must be in place before the

@@ -16,7 +16,7 @@ def _sections(n: int) -> list[SpecSection]:
         SpecSection(
             number=i,
             title=f"Section {i}",
-            fields=[SpecField(name=f"field_{i}", field_type="text")],
+            fields=[SpecField(name=f"Choice {i}", field_type="select")],
         )
         for i in range(1, n + 1)
     ]

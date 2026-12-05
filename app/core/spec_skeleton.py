@@ -40,6 +40,9 @@ def normalize_field_type(raw: str) -> str:
         "text box": "text",
         "calender": "date",
         "calendar": "date",
+        "photo": "live_capture",
+        "photograph": "live_capture",
+        "live photo": "live_capture",
     }
     return aliases.get(key, _ALLOWED.get(key, "text"))
 
@@ -236,7 +239,7 @@ def _default_options_for_field(label: str, ftype: str) -> list[dict]:
             {"value": "YES", "label": {"en": "Yes"}},
             {"value": "NO", "label": {"en": "No"}},
         ]
-    return [{"value": "option_1", "label": {"en": "Option 1"}}]
+    return [{"value": 1, "label": {"en": "Option 1"}}]
 
 
 def _unique_id(base: str, used: set[str]) -> str:

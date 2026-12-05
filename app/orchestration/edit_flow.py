@@ -44,7 +44,18 @@ from app.core.change_set import (
     list_changed_ids,
     parse_change_set,
 )
-from app.core.context_selector import ContextLevel, select_context, select_context_for_ids
+from app.core.context_selector import (
+    ContextLevel,
+    select_context,
+    select_context_for_ids,
+)
+from app.core.form_index import build_index
+from app.core.target_resolver import (
+    MIN_SCORE,
+    _content_tokens,
+    _exact_id_hits,
+    _score_field_parts,
+)
 from app.kb.binder import _walk_fields, bind_kb_to_form
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import build_kb_prompt_block
@@ -214,8 +225,11 @@ def _new_field_ids(ops: list[Op]) -> set[str]:
 
 
 def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]:
-    """Drop ops that touch existing fields outside `keep_field_ids`."""
-    if not keep_field_ids:
+    """Drop ops that touch existing fields outside `keep_field_ids`.
+
+    None = do not restrict. Empty set = existing fields cannot change (add* only).
+    """
+    if keep_field_ids is None:
         return ops
     kept: list[Op] = []
     for op in ops:
@@ -237,12 +251,17 @@ def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]
 
 _TYPE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("api_trigger", ("api trigger", "api_trigger", "apitrigger")),
+    (
+        "beneficiary_aadhaar_ekyc",
+        ("e-kyc", "ekyc", "e kyc", "aadhaar ekyc"),
+    ),
 )
 
 
 def _unique_type_field_ids(form: dict[str, Any], instruction: str) -> set[str]:
     """If the prompt names a field type that exists once on the form, that id."""
     text = (instruction or "").lower()
+    found: set[str] = set()
     for field_type, phrases in _TYPE_HINTS:
         if not any(p in text for p in phrases):
             continue
@@ -252,28 +271,67 @@ def _unique_type_field_ids(form: dict[str, Any], instruction: str) -> set[str]:
             if f.get("type") == field_type and f.get("id")
         ]
         if len(ids) == 1:
-            return {ids[0]}
-    return set()
+            found.add(ids[0])
+    return found
 
 
-def _ids_losing_required(form: dict[str, Any], ops: list[Op]) -> set[str]:
-    """Field ids this change-set actually makes optional (currently required)."""
-    from app.core.form_index import build_index
-
+def _prompt_named_field_ids(form: dict[str, Any], instruction: str) -> set[str]:
     index = build_index(form)
-    ids: set[str] = set()
+    return {e.id for e in _exact_id_hits(index, instruction)}
+
+
+def _best_matching_op_ids(
+    form: dict[str, Any], instruction: str, ops: list[Op]
+) -> set[str]:
+    """Pick existing field id(s) the change-set touches that match the prompt."""
+    index = build_index(form)
+    named = _prompt_named_field_ids(form, instruction)
+    terms = _content_tokens(instruction)
+    scored: dict[str, int] = {}
+    seen: set[str] = set()
     for op in ops:
-        if not op.field_id or op.property != "required":
+        if op.type in (OpType.ADD_FIELD, OpType.ADD_SECTION):
             continue
-        dropping = op.type is OpType.UNSET_PROP or (
-            op.type is OpType.SET_PROP and op.value in (False, None)
-        )
-        if not dropping:
+        fid = op.field_id or op.table_id
+        if not fid or fid in seen:
             continue
-        entry = index.get_field(op.field_id)
-        if entry is not None and entry.node.get("required") is True:
-            ids.add(op.field_id)
-    return ids
+        seen.add(fid)
+        entry = index.get_field(fid)
+        if entry is None and op.table_id:
+            fid = op.table_id
+            entry = index.get_field(fid)
+        if entry is None:
+            continue
+        if fid in named:
+            scored[fid] = max(scored.get(fid, 0), 99)
+            continue
+        if not terms:
+            continue
+        parts = _score_field_parts(entry, terms)
+        if parts.score < MIN_SCORE:
+            continue
+        scored[fid] = parts.covered_count
+    if not scored:
+        return set()
+    cov_values = set(scored.values())
+    # Distinct coverage means the prompt named more than one field.
+    if len(cov_values) > 1:
+        return set(scored)
+    winners = set(scored)
+    if len(winners) <= 1:
+        return winners
+    # Same label on two fields: prefer the first that is currently required.
+    ordered: list[str] = []
+    nodes: dict[str, dict[str, Any]] = {}
+    for field in _walk_fields(form):
+        fid = str(field.get("id") or "")
+        if fid in winners:
+            ordered.append(fid)
+            nodes[fid] = field
+    required_true = [fid for fid in ordered if nodes[fid].get("required") is True]
+    if required_true:
+        return {required_true[0]}
+    return {ordered[0]} if ordered else winners
 
 
 def _keep_field_ids_for_edit(
@@ -284,9 +342,12 @@ def _keep_field_ids_for_edit(
 ) -> set[str]:
     if target_field_ids:
         return {t for t in target_field_ids if t}
+    keep: set[str] = set()
     if context_target_ids:
-        return {t for t in context_target_ids if t}
-    return _unique_type_field_ids(form, instruction)
+        keep.update(t for t in context_target_ids if t)
+    keep.update(_unique_type_field_ids(form, instruction))
+    keep.update(_prompt_named_field_ids(form, instruction))
+    return keep
 
 
 def _restore_other_fields(
@@ -334,21 +395,18 @@ def _parse_apply_validate(
     keep = set(keep_field_ids or ())
     if target_field_ids:
         keep.update(t for t in target_field_ids if t)
-    losing_required = _ids_losing_required(form, parsed.ops)
-    if not keep:
-        keep = losing_required
-    elif losing_required:
-        narrowed = keep & losing_required
-        if narrowed:
-            keep = narrowed
-    ops = _ops_for_targets(parsed.ops, keep or None)
+    keep.update(_unique_type_field_ids(form, user_text))
+    keep.update(_prompt_named_field_ids(form, user_text))
+    keep.update(_best_matching_op_ids(form, user_text, parsed.ops))
+    restrict: set[str] | None = keep
+    ops = _ops_for_targets(parsed.ops, restrict)
     applied: ApplyResult = apply_change_set(form, ops)
     if not applied.ok:
         return _StepOutcome(ok=False, errors=[f"apply: {e}" for e in applied.errors])
 
     bound = applied.form
-    if keep:
-        _restore_other_fields(form, bound, keep)
+    if restrict:
+        _restore_other_fields(form, bound, restrict)
     kb_warnings: list[str] = []
     new_ids = _new_field_ids(ops)
     if kb_snapshot and new_ids:

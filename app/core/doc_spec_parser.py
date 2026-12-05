@@ -415,7 +415,7 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
 
     catalog = _parse_catalog_spec(text)
     if catalog is not None:
-        return catalog
+        return _gated_spec(catalog, source="catalog")
 
 
     service_name: str | None = None
@@ -423,6 +423,7 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
     cross_field_validators: list[SpecCrossFieldValidator] = []
     current: SpecSection | None = None
     column_map: dict[str, int] | None = None
+    saw_type_header = False
     cross_field_mode = False
     cross_column_map: dict[str, int] | None = None
 
@@ -506,6 +507,7 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
             _HEADER_HINT.search(parts[0]) and any("type" in _norm_header_cell(p) for p in parts)
         ):
             column_map = header_map or _default_column_map(len(parts))
+            saw_type_header = True
             continue
 
         cmap = column_map or _default_column_map(len(parts))
@@ -523,20 +525,23 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
     if len(sections) < 2:
         titled = _parse_titled_outline(text)
         if titled is not None:
-            return titled
+            return _gated_spec(titled, source="outline")
         return None
 
     total_fields = sum(len(s.fields) for s in sections)
     if total_fields < 3:
         titled = _parse_titled_outline(text)
         if titled is not None:
-            return titled
+            return _gated_spec(titled, source="outline")
         return None
 
-    return ParsedFieldSpec(
-        sections=sections,
-        service_name=service_name,
-        cross_field_validators=cross_field_validators,
+    return _gated_spec(
+        ParsedFieldSpec(
+            sections=sections,
+            service_name=service_name,
+            cross_field_validators=cross_field_validators,
+        ),
+        source="typed_table" if saw_type_header else "numbered_outline",
     )
 
 
@@ -647,6 +652,10 @@ def spec_from_object(obj: Any) -> ParsedFieldSpec | None:
     """
     if not isinstance(obj, dict):
         return None
+    if obj.get("reject") or obj.get("notAForm"):
+        return None
+    if obj.get("sections") == []:
+        return None
     service = obj.get("serviceName") or obj.get("service_name") or obj.get("service")
     service_name = str(service).strip() if service else None
     raw_sections = obj.get("sections")
@@ -665,6 +674,15 @@ def spec_from_object(obj: Any) -> ParsedFieldSpec | None:
                 parsed = _one_catalog_field(row, title)
                 if parsed is not None:
                     fields.append(parsed)
+                continue
+            if isinstance(row, (list, tuple)) and row:
+                name = str(row[0] or "").strip()
+                if not name:
+                    continue
+                ftype = str(row[1]).strip() if len(row) > 1 and row[1] else "text"
+                fields.append(
+                    SpecField(name=name, field_type=ftype, raw_line=name)
+                )
                 continue
             if not isinstance(row, dict):
                 continue
@@ -689,7 +707,10 @@ def spec_from_object(obj: Any) -> ParsedFieldSpec | None:
             sections.append(SpecSection(number=i, title=title, fields=fields))
     if not sections or sum(len(s.fields) for s in sections) < 1:
         return None
-    return ParsedFieldSpec(sections=sections, service_name=service_name or None)
+    cleaned = _apply_chrome_filter(
+        ParsedFieldSpec(sections=sections, service_name=service_name or None)
+    )
+    return cleaned
 
 
 def parse_numbered_field_spec(text: str) -> list[SpecSection] | None:
@@ -698,6 +719,52 @@ def parse_numbered_field_spec(text: str) -> list[SpecSection] | None:
     if parsed is None:
         return None
     return parsed.sections
+
+
+def _apply_chrome_filter(parsed: ParsedFieldSpec) -> ParsedFieldSpec | None:
+    from app.core.doc_chrome import filter_spec_chrome
+
+    return filter_spec_chrome(parsed)
+
+
+_EXPLICIT_TYPE_IN_LINE = re.compile(
+    r":\s*(dropdown|select|textbox|text\s*box|textarea|checkbox|file|"
+    r"date|phone|email|radio|pincode|calender|calendar)\b",
+    re.I,
+)
+
+
+def _field_declares_type(field: SpecField) -> bool:
+    """True when the source line names a type (not inferred from the label)."""
+    return bool(_EXPLICIT_TYPE_IN_LINE.search(field.raw_line or field.name or ""))
+
+
+def _is_confident_spec(parsed: ParsedFieldSpec, source: str) -> bool:
+    """True only for real builder specs — not numbered citizen application PDFs."""
+    total = sum(len(s.fields) for s in parsed.sections)
+    if total < 1:
+        return False
+    if source == "catalog":
+        return len(parsed.sections) >= 2 and total >= 3
+    if source == "typed_table":
+        return len(parsed.sections) >= 2 and total >= 3
+    declared = sum(
+        1 for s in parsed.sections for f in s.fields if _field_declares_type(f)
+    )
+    if source == "numbered_outline":
+        return declared >= 2 and (declared / total) >= 0.4
+    return False
+
+
+def _gated_spec(parsed: ParsedFieldSpec | None, *, source: str) -> ParsedFieldSpec | None:
+    if parsed is None:
+        return None
+    cleaned = _apply_chrome_filter(parsed)
+    if cleaned is None:
+        return None
+    if not _is_confident_spec(cleaned, source):
+        return None
+    return cleaned
 
 
 def spec_summary_for_prompt(sections: list[SpecSection]) -> str:

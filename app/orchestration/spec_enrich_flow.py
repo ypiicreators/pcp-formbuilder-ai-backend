@@ -13,6 +13,13 @@ from typing import Any, AsyncIterator, Callable
 from app.core.doc_trace import stage
 from app.config import get_settings
 from app.core.doc_spec_parser import SpecCrossFieldValidator, SpecSection
+from app.core.enrich_patch import (
+    all_field_ids,
+    compact_fields_for_prompt,
+    fields_needing_enrich,
+    kb_scope_text,
+    materialize_enrich_output,
+)
 from app.core.spec_skeleton import (
     build_spec_skeleton,
     skeleton_field_counts,
@@ -23,11 +30,13 @@ from app.orchestration.generate_flow import (
     _Outcome,
     _parse_and_validate,
 )
+from app.kb.binder import bind_kb_to_form
 from app.kb.prompt import KbPromptContext
 from app.orchestration.spec_document_flow import section_scope_text
 from app.prompts.spec_enrich_prompts import (
     build_spec_enrich_system_prompt,
     build_spec_enrich_user_prompt,
+    build_spec_repair_full_system_prompt,
 )
 from app.prompts.user_prompts import build_repair_prompt
 from app.orchestration.progress import creating_section, event as progress_event, validating_section
@@ -38,6 +47,22 @@ logger = logging.getLogger("app.orchestration.spec_enrich_flow")
 Finalize = Callable[
     [dict[str, Any] | None, list[str], dict[str, Any] | None], GenerateResult
 ]
+
+
+def _bind_geo_on_skeleton(
+    skeleton: dict[str, Any],
+    sections: list[SpecSection],
+    kb: KbPromptContext | None,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Apply datasources before enrich so the model does not invent static geo options."""
+    if not kb or not kb.entries:
+        return skeleton
+    bound, notes = bind_kb_to_form(
+        skeleton, kb.entries, section_scope_text(sections)
+    )
+    warnings.extend(notes)
+    return bound
 
 
 async def run_spec_enrich_flow(
@@ -55,7 +80,6 @@ async def run_spec_enrich_flow(
     settings = get_settings()
     if max_repair_attempts is None:
         max_repair_attempts = settings.max_repair_attempts
-    kb_block = kb.block_for(section_scope_text(sections)) if kb else ""
 
     started = time.monotonic()
     with stage(logger, "skeleton", sections=len(sections)) as st:
@@ -65,21 +89,29 @@ async def run_spec_enrich_flow(
             cross_field_validators=cross_field_validators,
             identity=kb.identity_for if kb else None,
         )
+        skeleton = _bind_geo_on_skeleton(skeleton, sections, kb, skel_warnings)
         st["fields"] = len(manifest)
         st["warnings"] = len(skel_warnings)
-        st["kb_prompt_chars"] = len(kb_block)
 
-    enriched, enrich_warnings, ok = await _enrich_once(
-        skeleton,
-        manifest,
-        sections,
-        provider,
-        instruction,
-        max_repair_attempts=max_repair_attempts,
-        max_tokens=settings.doc_spec_enrich_max_tokens,
-        kb_block=kb_block,
-        kb_entries=kb.entries if kb else None,
+    need_ids, kb_block, user = _enrich_prompt_parts(
+        skeleton, manifest, sections, instruction, kb
     )
+    if not need_ids:
+        logger.info("spec_enrich: skip LLM (all fields already complete)")
+        enriched, enrich_warnings, ok = skeleton, [], True
+    else:
+        enriched, enrich_warnings, ok = await _enrich_once(
+            skeleton,
+            manifest,
+            sections,
+            provider,
+            instruction,
+            max_repair_attempts=max_repair_attempts,
+            max_tokens=settings.doc_spec_enrich_max_tokens,
+            kb_block=kb_block,
+            kb_entries=kb.entries if kb else None,
+            user_prompt=user,
+        )
     if not ok or enriched is None:
         return await _fallback_section_flow(
             sections,
@@ -100,7 +132,7 @@ async def run_spec_enrich_flow(
             provider,
             outcome.errors,
             max_repair_attempts,
-            max_tokens=settings.doc_spec_enrich_max_tokens,
+            max_tokens=settings.doc_spec_repair_max_tokens,
             kb_block=kb_block,
             kb_entries=kb.entries if kb else None,
         )
@@ -150,7 +182,6 @@ async def run_spec_enrich_flow_stream(
     settings = get_settings()
     if max_repair_attempts is None:
         max_repair_attempts = settings.max_repair_attempts
-    kb_block = kb.block_for(section_scope_text(sections)) if kb else ""
 
     started = time.monotonic()
     total = len(sections)
@@ -168,11 +199,14 @@ async def run_spec_enrich_flow_stream(
             cross_field_validators=cross_field_validators,
             identity=kb.identity_for if kb else None,
         )
+        skeleton = _bind_geo_on_skeleton(skeleton, sections, kb, skel_warnings)
         st["fields"] = len(manifest)
         st["warnings"] = len(skel_warnings)
-        st["kb_prompt_chars"] = len(kb_block)
     yield ("partial", skeleton)
 
+    need_ids, kb_block, user = _enrich_prompt_parts(
+        skeleton, manifest, sections, instruction, kb
+    )
     yield progress_event(
         "enrich",
         "Adding field types, options, and validations…",
@@ -183,10 +217,15 @@ async def run_spec_enrich_flow_stream(
     enrich_warnings: list[str] = []
     raw_from_stream: str | None = None
     system = build_spec_enrich_system_prompt()
-    user = build_spec_enrich_user_prompt(skeleton, manifest, instruction, kb_block=kb_block)
+
+    if not need_ids:
+        logger.info("spec_enrich stream: skip LLM (all fields already complete)")
+        enriched = skeleton
 
     streamed = bool(
-        settings.doc_spec_enrich_use_stream and getattr(provider, "supports_streaming", False)
+        need_ids
+        and settings.doc_spec_enrich_use_stream
+        and getattr(provider, "supports_streaming", False)
     )
     if streamed:
         chunks: list[str] = []
@@ -230,8 +269,10 @@ async def run_spec_enrich_flow_stream(
                             )
                 raw_from_stream = "".join(chunks)
                 st["output_chars"] = len(raw_from_stream)
-                parsed = _parse_and_validate(
-                    raw_from_stream, kb_identity=kb.entries if kb else None
+                parsed = _outcome_from_enrich_raw(
+                    raw_from_stream,
+                    skeleton,
+                    kb_entries=kb.entries if kb else None,
                 )
                 if parsed.ok and parsed.form:
                     enriched = parsed.form
@@ -250,17 +291,19 @@ async def run_spec_enrich_flow_stream(
 
     if enriched is None and raw_from_stream:
         yield progress_event("repair", "Optimizing the generated form…")
-        partial = _parse_and_validate(
-            raw_from_stream, kb_identity=kb.entries if kb else None
+        partial = _outcome_from_enrich_raw(
+            raw_from_stream,
+            skeleton,
+            kb_entries=kb.entries if kb else None,
         )
-        base = partial.form if partial.ok and partial.form else skeleton
+        base = partial.form if partial.form else skeleton
         repaired = await _repair_full_form(
             sections,
             base,
             provider,
             partial.errors if not partial.ok else [],
             max_repair_attempts,
-            max_tokens=settings.doc_spec_enrich_max_tokens,
+            max_tokens=settings.doc_spec_repair_max_tokens,
             kb_block=kb_block,
             kb_entries=kb.entries if kb else None,
         )
@@ -283,6 +326,7 @@ async def run_spec_enrich_flow_stream(
             max_tokens=settings.doc_spec_enrich_max_tokens,
             kb_block=kb_block,
             kb_entries=kb.entries if kb else None,
+            user_prompt=user,
         )
     if enriched is None:
         # A streamed attempt that failed is not retried as a second full call (each
@@ -311,7 +355,7 @@ async def run_spec_enrich_flow_stream(
             provider,
             outcome.errors,
             max_repair_attempts,
-            max_tokens=settings.doc_spec_enrich_max_tokens,
+            max_tokens=settings.doc_spec_repair_max_tokens,
             kb_block=kb_block,
             kb_entries=kb.entries if kb else None,
         )
@@ -368,6 +412,49 @@ def _new_section_titles(
     return found
 
 
+def _enrich_prompt_parts(
+    skeleton: dict[str, Any],
+    manifest: list[dict[str, str]],
+    sections: list[SpecSection],
+    instruction: str | None,
+    kb: KbPromptContext | None,
+) -> tuple[list[str], str, str]:
+    need_ids = fields_needing_enrich(skeleton, manifest)
+    need_fields = compact_fields_for_prompt(skeleton, need_ids)
+    ids = all_field_ids(skeleton)
+    kb_block = ""
+    if kb:
+        scope = kb_scope_text(skeleton, need_ids) or section_scope_text(sections)
+        kb_block = kb.block_for(scope)
+    user = build_spec_enrich_user_prompt(
+        skeleton,
+        manifest,
+        instruction,
+        kb_block=kb_block,
+        need_fields=need_fields,
+        all_ids=ids,
+    )
+    logger.info(
+        "spec_enrich: patch mode need=%d skip=%d kb_chars=%d",
+        len(need_ids),
+        max(0, len(ids) - len(need_ids)),
+        len(kb_block),
+    )
+    return need_ids, kb_block, user
+
+
+def _outcome_from_enrich_raw(
+    raw: str,
+    skeleton: dict[str, Any],
+    *,
+    kb_entries: list | None = None,
+) -> _Outcome:
+    form, err = materialize_enrich_output(raw, skeleton)
+    if form is None:
+        return _Outcome(ok=False, errors=[err or "could not parse enrich JSON"])
+    return _parse_and_validate(json.dumps(form), kb_identity=kb_entries)
+
+
 def _validate_enriched(
     sections: list[SpecSection],
     form: dict[str, Any],
@@ -404,9 +491,12 @@ async def _enrich_once(
     max_tokens: int,
     kb_block: str = "",
     kb_entries: list | None = None,
+    user_prompt: str | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], bool]:
     system = build_spec_enrich_system_prompt()
-    user = build_spec_enrich_user_prompt(skeleton, manifest, instruction, kb_block=kb_block)
+    user = user_prompt or build_spec_enrich_user_prompt(
+        skeleton, manifest, instruction, kb_block=kb_block
+    )
     with stage(
         logger, "enrich", mode="single-call", prompt_chars=len(system) + len(user)
     ) as st:
@@ -419,7 +509,7 @@ async def _enrich_once(
             logger.warning("spec_enrich: LLM error: %s", exc)
             return None, [], False
         st["output_chars"] = len(raw)
-    outcome = _parse_and_validate(raw, kb_identity=kb_entries)
+    outcome = _outcome_from_enrich_raw(raw, skeleton, kb_entries=kb_entries)
     if outcome.ok and outcome.form:
         count_errors = skeleton_field_counts(sections, outcome.form)
         if not count_errors:
@@ -439,7 +529,7 @@ async def _enrich_once(
         provider,
         errors,
         max_repair_attempts,
-        max_tokens=max_tokens,
+        max_tokens=get_settings().doc_spec_repair_max_tokens,
         kb_block=kb_block,
         kb_entries=kb_entries,
     )
@@ -463,7 +553,7 @@ async def _repair_full_form(
     kb_block: str = "",
     kb_entries: list | None = None,
 ) -> dict[str, Any] | None:
-    system = build_spec_enrich_system_prompt()
+    system = build_spec_repair_full_system_prompt()
     last_raw = json.dumps(form, ensure_ascii=False)
     last_errors = errors
     for attempt in range(1, max_attempts + 1):

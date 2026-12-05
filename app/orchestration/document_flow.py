@@ -48,13 +48,15 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from app.config import get_settings
+from app.core.doc_content_gate import NOT_A_FORM_MESSAGE, document_is_not_a_form
 from app.core.doc_spec_parser import parse_field_spec_document
 from app.core.document_convert import (
     DocumentConversionError,
+    PDF_PASSWORD_PROTECTED_MESSAGE,
     extract_docx_text,
+    extract_pdf_text,
     is_docx,
     is_pdf,
-    extract_pdf_text,
 )
 from app.core.form_merge import merge_generated_sections
 from app.core.doc_trace import ensure_trace, stage
@@ -160,6 +162,10 @@ async def run_document_flow(
     if prepared.error:
         logger.error("document_flow: upload rejected: %s", prepared.error)
         return GenerateResult(status=GenerateStatus.FAILED, errors=[prepared.error])
+    not_form = document_is_not_a_form(prepared.extracted_text)
+    if not_form:
+        logger.warning("document_flow: rejected non-form document")
+        return GenerateResult(status=GenerateStatus.FAILED, errors=[not_form])
 
     kb_snapshot, kb_block, kb_ctx = await _load_kb_traced(instruction, prepared)
     finalize = _timed_finalize(
@@ -191,6 +197,14 @@ async def run_document_flow(
             cross_field_validators=parsed_spec.cross_field_validators,
             kb=kb_ctx,
         )
+
+    return GenerateResult(
+        status=GenerateStatus.FAILED,
+        errors=[
+            "Could not extract a field list from this document. "
+            "Try a Word/PDF with a clearer text layer, or a field-spec table."
+        ],
+    )
 
     system_prompt = get_system_prompt()
 
@@ -322,6 +336,11 @@ async def run_document_flow_stream(
         logger.error("document_flow(stream): upload rejected: %s", prepared.error)
         yield ("error", [prepared.error])
         return
+    not_form = document_is_not_a_form(prepared.extracted_text)
+    if not_form:
+        logger.warning("document_flow(stream): rejected non-form document")
+        yield ("error", [not_form])
+        return
 
     yield progress_event("read", "Extracting fields and sections…")
     kb_snapshot, kb_block, kb_ctx = await _load_kb_traced(instruction, prepared)
@@ -364,6 +383,15 @@ async def run_document_flow_stream(
         ):
             yield event
         return
+
+    yield (
+        "error",
+        [
+            "Could not extract a field list from this document. "
+            "Try a Word/PDF with a clearer text layer, or a field-spec table."
+        ],
+    )
+    return
 
     # If streaming isn't supported, fall back to the non-streaming flow and
     # emit its result as a single terminal event (no deltas).
@@ -550,6 +578,9 @@ def _parse_spec_traced(text: str | None):
         return None
     with stage(logger, "parse_spec", text_chars=len(text)) as st:
         parsed = parse_field_spec_document(text)
+        from app.core.doc_chrome import ensure_live_capture_photos
+
+        parsed = ensure_live_capture_photos(parsed, text)
         if parsed:
             st["sections"] = len(parsed.sections)
             st["fields"] = sum(len(sec.fields) for sec in parsed.sections)
@@ -572,7 +603,10 @@ async def _extract_spec_traced(prepared: _Prepared, instruction: str | None, pro
         attachments=attachments,
     )
     if parsed is None:
-        logger.warning("document_flow: spec extract produced nothing; falling back to one-shot form JSON")
+        logger.warning(
+            "document_flow: spec extract produced nothing; "
+            "not falling back to one-shot form JSON (too large and often truncated)"
+        )
     return parsed
 
 
@@ -707,8 +741,14 @@ def prepare_document_upload(
     if is_pdf(filename, content_type):
         try:
             text = extract_pdf_text(file_bytes)
-        except DocumentConversionError:
-            pass
+        except DocumentConversionError as exc:
+            msg = str(exc)
+            if (
+                msg == PDF_PASSWORD_PROTECTED_MESSAGE
+                or "password" in msg.lower()
+                or "encrypt" in msg.lower()
+            ):
+                return _Prepared(error=PDF_PASSWORD_PROTECTED_MESSAGE)
         else:
             if text.strip():
                 return _Prepared(

@@ -109,6 +109,130 @@ def test_optional_edit_does_not_strip_unrelated_required_false_keys():
     assert fields["UIN"].get("required") is False
 
 
+def test_declaration_and_ekyc_mandatory_keeps_other_required_false_keys():
+    form = {
+        "sections": [
+            {
+                "id": "reg",
+                "title": {"en": "Reg"},
+                "fields": [
+                    {
+                        "id": "beneficiary_aadhaar_ekyc",
+                        "type": "beneficiary_aadhaar_ekyc",
+                        "label": {"en": "Applicant's Aadhaar eKYC"},
+                    },
+                    {
+                        "id": "checkbox_declaration",
+                        "type": "checkbox",
+                        "label": {"en": "I hereby declare that the details given above are true."},
+                    },
+                    {
+                        "id": "email_id",
+                        "type": "email",
+                        "label": {"en": "Email ID"},
+                        "required": False,
+                    },
+                    {
+                        "id": "UIN",
+                        "type": "text",
+                        "label": {"en": "UIN"},
+                        "required": False,
+                        "hidden": True,
+                    },
+                ],
+            }
+        ]
+    }
+    raw = json.dumps(
+        [
+            {
+                "op": "setProp",
+                "fieldId": "checkbox_declaration",
+                "property": "required",
+                "value": True,
+            },
+            {
+                "op": "setProp",
+                "fieldId": "beneficiary_aadhaar_ekyc",
+                "property": "required",
+                "value": True,
+            },
+            {"op": "unsetProp", "fieldId": "email_id", "property": "required"},
+            {"op": "unsetProp", "fieldId": "UIN", "property": "required"},
+        ]
+    )
+    outcome = _parse_apply_validate(
+        form,
+        raw,
+        user_text=(
+            "In this JSON kindly make checkbox_declaration field mandatory "
+            "and also field for e-kyc field also mandatory"
+        ),
+    )
+    assert outcome.ok, outcome.errors
+    fields = {f["id"]: f for f in outcome.updated["sections"][0]["fields"]}
+    assert fields["checkbox_declaration"].get("required") is True
+    assert fields["beneficiary_aadhaar_ekyc"].get("required") is True
+    assert fields["email_id"].get("required") is False
+    assert fields["UIN"].get("required") is False
+
+
+def test_named_field_edit_does_not_require_declaration_or_ekyc():
+    form = {
+        "sections": [
+            {
+                "id": "reg",
+                "title": {"en": "Reg"},
+                "fields": [
+                    {
+                        "id": "dsn_no",
+                        "type": "text",
+                        "label": {"en": "License Number"},
+                        "required": True,
+                    },
+                    {
+                        "id": "beneficiary_aadhaar_ekyc",
+                        "type": "beneficiary_aadhaar_ekyc",
+                        "label": {"en": "Applicant's Aadhaar eKYC"},
+                    },
+                    {
+                        "id": "checkbox_declaration",
+                        "type": "checkbox",
+                        "label": {
+                            "en": "I hereby declare that the details given above are true."
+                        },
+                    },
+                ],
+            }
+        ]
+    }
+    raw = json.dumps(
+        [
+            {"op": "unsetProp", "fieldId": "dsn_no", "property": "required"},
+            {
+                "op": "setProp",
+                "fieldId": "beneficiary_aadhaar_ekyc",
+                "property": "required",
+                "value": True,
+            },
+            {
+                "op": "setProp",
+                "fieldId": "checkbox_declaration",
+                "property": "required",
+                "value": True,
+            },
+        ]
+    )
+    outcome = _parse_apply_validate(
+        form, raw, user_text="make licence number non-mandatory"
+    )
+    assert outcome.ok, outcome.errors
+    fields = {f["id"]: f for f in outcome.updated["sections"][0]["fields"]}
+    assert "required" not in fields["dsn_no"]
+    assert "required" not in fields["beneficiary_aadhaar_ekyc"]
+    assert "required" not in fields["checkbox_declaration"]
+
+
 def test_preexisting_invalid_column_type_does_not_block_unrelated_edit():
     form = {
         "sections": [

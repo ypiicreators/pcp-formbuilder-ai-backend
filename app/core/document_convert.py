@@ -36,6 +36,11 @@ PDF_CONTENT_TYPES = {"application/pdf"}
 PDF_EXTENSIONS = {".pdf"}
 
 
+PDF_PASSWORD_PROTECTED_MESSAGE = (
+    "This PDF is password-protected. Unlock it and upload it again."
+)
+
+
 class DocumentConversionError(Exception):
     """Raised when a Word document cannot be read / has no extractable text."""
 
@@ -186,9 +191,16 @@ def extract_pdf_text(data: bytes) -> str:
     try:
         doc = fitz.open(stream=data, filetype="pdf")
     except Exception as exc:
+        msg = str(exc).lower()
+        if "password" in msg or "encrypt" in msg:
+            raise DocumentConversionError(PDF_PASSWORD_PROTECTED_MESSAGE) from exc
         raise DocumentConversionError(
             "Could not read the PDF — it may be corrupt or password-protected."
         ) from exc
+
+    if getattr(doc, "needs_pass", False):
+        doc.close()
+        raise DocumentConversionError(PDF_PASSWORD_PROTECTED_MESSAGE)
 
     lines: list[str] = []
     try:

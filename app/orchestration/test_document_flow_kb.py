@@ -3,7 +3,6 @@
 import asyncio
 import io
 import json
-import re
 
 from docx import Document
 
@@ -73,16 +72,7 @@ class _EchoSkeleton(LLMProvider):
 
     async def generate(self, system_prompt, user_prompt, attachments=None, *, max_tokens=None):
         self.prompts.append(user_prompt)
-        m = re.search(r'SKELETON \(preserve structure exactly\):\n"""\n(.*?)\n"""', user_prompt, re.S)
-        if m:
-            form = json.loads(m.group(1))
-            for sec in form["sections"]:
-                for fld in sec["fields"]:
-                    for i, opt in enumerate(fld.get("options") or []):
-                        if isinstance(opt, dict) and not isinstance(opt.get("value"), int):
-                            opt["value"] = i + 1
-            self._form = form
-        return json.dumps(self._form)
+        return json.dumps({"fields": {}})
 
 
 def test_document_flow_applies_kb_prompt_and_bindings(monkeypatch):
@@ -97,7 +87,6 @@ def test_document_flow_applies_kb_prompt_and_bindings(monkeypatch):
     )
 
     assert result.status.value == "proposal", result.errors
-    # Whole KB reaches the model, not just datasources.
     assert "PUBLISHED KNOWLEDGE BASE" in provider.prompts[0]
     assert "RULE-MARKER-XYZ" in provider.prompts[0]
 
