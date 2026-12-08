@@ -51,6 +51,7 @@ from app.core.context_selector import (
     select_context,
     select_context_for_ids,
 )
+from app.core.fast_edit import try_apply_fast_edit
 from app.core.form_index import build_index
 from app.core.target_resolver import (
     MIN_SCORE,
@@ -58,15 +59,21 @@ from app.core.target_resolver import (
     _content_tokens,
     _exact_id_hits,
     _score_field_parts,
+    extract_target_clause,
     resolve_target,
 )
 from app.kb.binder import _walk_fields, bind_kb_to_form
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import build_kb_prompt_block
+from app.prompts.contract_select import get_system_prompt_for_request
 from app.prompts.system_prompt import get_system_prompt
 from app.prompts.user_prompts import build_edit_prompt, build_repair_prompt
 from app.providers.base import LLMError, LLMProvider
 from app.validation.validator import validate_form
+
+import logging
+
+logger = logging.getLogger("app.orchestration.edit_flow")
 
 
 class EditStatus(str, Enum):
@@ -93,8 +100,11 @@ class EditResult:
     warnings: list[str] = dc_field(default_factory=list)
     errors: list[str] = dc_field(default_factory=list)
     clarification: list[dict[str, str]] = dc_field(default_factory=list)
+    clarification_question: str = ""
     # Telemetry: which context level was used, for logs/tuning.
     context_level: str = ""
+    # Already-loaded KB snapshot so routes can reuse it for follow-ups.
+    kb_snapshot: list[dict[str, Any]] | None = None
 
 
 async def run_edit_flow(
@@ -104,6 +114,7 @@ async def run_edit_flow(
     *,
     target_field_ids: list[str] | None = None,
     max_repair_attempts: int | None = None,
+    fast_provider: LLMProvider | None = None,
 ) -> EditResult:
     """
     Run the edit pipeline for `instruction` against `form` using `provider`.
@@ -115,8 +126,9 @@ async def run_edit_flow(
     specific fields, we edit exactly those — bypassing NL target resolution and
     the clarification step entirely (they already told us the targets).
     """
+    settings = get_settings()
     if max_repair_attempts is None:
-        max_repair_attempts = get_settings().max_repair_attempts
+        max_repair_attempts = settings.max_repair_attempts
 
     # --- 1. Context selection (deterministic) -----------------------------
     if target_field_ids:
@@ -126,10 +138,33 @@ async def run_edit_flow(
         selection = select_context(form, instruction)
 
         if selection.level is ContextLevel.CLARIFY:
+            q = (
+                "Which field would you like to update?"
+                if re.search(r"\b(label|rename|relabel)\b", instruction or "", re.I)
+                else "Which field did you mean?"
+            )
             return EditResult(
                 status=EditStatus.NEEDS_CLARIFICATION,
                 clarification=selection.clarification,
+                clarification_question=q,
                 context_level=selection.level.value,
+            )
+
+    # --- 1b. Strict zero-LLM fast path for trivial unambiguous edits ------
+    resolved_ids = list(target_field_ids) if target_field_ids else list(selection.target_ids)
+    if settings.edit_deterministic_fast_path and resolved_ids:
+        fast_out = try_apply_fast_edit(form, instruction, resolved_ids)
+        if fast_out is not None:
+            updated_form, fast_warnings = fast_out
+            logger.info(
+                "edit_flow: deterministic fast-path applied (targets=%s, 0 LLM tokens)",
+                resolved_ids,
+            )
+            return _finalize(
+                form,
+                updated_form,
+                fast_warnings,
+                f"{selection.level.value}:fast_path",
             )
 
     keep_field_ids = _keep_field_ids_for_edit(
@@ -140,15 +175,32 @@ async def run_edit_flow(
     kb_block = build_kb_prompt_block(kb_snapshot, instruction, mode="edit")
 
     # --- 2. First LLM call ------------------------------------------------
-    system_prompt = get_system_prompt()
+    # Scope contract selection to the selected context (not unrelated sections)
+    # so targeted text edits hit Tier 0/1 instead of pulling table/OCR manuals.
+    system_prompt, prompt_tier = get_system_prompt_for_request(
+        instruction, mode="edit", form=selection.context or form
+    )
+    active_provider = (
+        fast_provider
+        if fast_provider is not None and prompt_tier in ("core_only", "standard")
+        else provider
+    )
     user_prompt = build_edit_prompt(
         selection.context or {}, instruction, target_field_ids=target_field_ids
     )
     if kb_block:
         user_prompt = f"{user_prompt}\n\n{kb_block}"
 
+    logger.info(
+        "edit_flow: context=%s tier=%s sys_chars=%d user_chars=%d",
+        selection.level.value,
+        prompt_tier,
+        len(system_prompt),
+        len(user_prompt),
+    )
+
     try:
-        raw = await provider.generate(system_prompt, user_prompt)
+        raw = await active_provider.generate(system_prompt, user_prompt)
     except LLMError as exc:
         return EditResult(
             status=EditStatus.FAILED,
@@ -166,9 +218,15 @@ async def run_edit_flow(
         keep_field_ids=keep_field_ids,
     )
     if outcome.ok:
-        return _finalize(form, outcome.updated, outcome.warnings, selection.level.value)
+        return _finalize(
+            form,
+            outcome.updated,
+            outcome.warnings,
+            selection.level.value,
+            kb_snapshot=kb_snapshot,
+        )
 
-    # --- 4. Bounded repair (one LLM call by default) ----------------------
+    # --- 4. Bounded repair (always uses full primary provider) ------------
     attempts = 0
     last_errors = outcome.errors
     last_raw = raw
@@ -193,7 +251,11 @@ async def run_edit_flow(
         )
         if outcome.ok:
             return _finalize(
-                form, outcome.updated, outcome.warnings, selection.level.value
+                form,
+                outcome.updated,
+                outcome.warnings,
+                selection.level.value,
+                kb_snapshot=kb_snapshot,
             )
         last_errors = outcome.errors
 
@@ -315,8 +377,11 @@ def _best_matching_op_ids(
 ) -> set[str]:
     """Pick existing field id(s) the change-set touches that match the prompt."""
     index = build_index(form)
-    named = _prompt_named_field_ids(form, instruction)
-    terms = _content_tokens(instruction)
+    target_clause = extract_target_clause(instruction) or instruction
+    named = _prompt_named_field_ids(form, target_clause) | _prompt_named_field_ids(
+        form, instruction
+    )
+    terms = _content_tokens(target_clause) or _content_tokens(instruction)
     scored: dict[str, int] = {}
     seen: set[str] = set()
     for op in ops:
@@ -691,6 +756,8 @@ def _finalize(
     updated: dict[str, Any],
     warnings: list[str],
     context_level: str,
+    *,
+    kb_snapshot: list[dict[str, Any]] | None = None,
 ) -> EditResult:
     """Build the diff and package a PROPOSAL result."""
     # Recompute changed ids from the applied form vs original (robust even if
@@ -703,4 +770,5 @@ def _finalize(
         diff=diff,
         warnings=warnings,
         context_level=context_level,
+        kb_snapshot=kb_snapshot,
     )

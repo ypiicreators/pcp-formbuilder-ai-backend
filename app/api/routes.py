@@ -69,7 +69,7 @@ from app.orchestration.workflow_generate_flow import (
     run_workflow_generate_flow,
 )
 from app.providers.base import LLMError
-from app.providers.factory import get_provider
+from app.providers.factory import get_fast_provider, get_provider
 
 logger = logging.getLogger("app.api.routes")
 
@@ -206,6 +206,7 @@ async def assist_document(
             instruction=prompt,
             provider=provider,
             base_form=base_form,
+            fast_provider=get_fast_provider(),
         )
         if result.status is GenerateStatus.FAILED:
             outcome = "failed"
@@ -225,7 +226,12 @@ async def assist_document(
         log_summary(logger, outcome)
 
     # Document mode creates a whole form (like generate): no "before" diff.
-    return await _kb_followup_response(result.form or {}, result.warnings, None)
+    return await _kb_followup_response(
+        result.form or {},
+        result.warnings,
+        None,
+        kb_snapshot=result.kb_snapshot,
+    )
 
 
 @router.post("/form-ai/assist-document-stream", tags=["form-ai"])
@@ -303,6 +309,7 @@ async def assist_document_stream(
                 instruction=prompt,
                 provider=provider,
                 base_form=parsed_base,
+                fast_provider=get_fast_provider(),
             ):
                 at = time.monotonic() - trace_started
                 if event == "delta":
@@ -397,10 +404,12 @@ def _dismissed_kb_keys(raw: list[str] | None) -> set[str]:
 async def _kb_followup_event(
     form: dict,
     dismissed_kb_recommendations: list[str] | None = None,
+    *,
+    kb_snapshot: list | None = None,
 ) -> dict | None:
     """Published follow-up fields, or None if the form already satisfies the rule."""
     try:
-        kb = await fetch_live_kb()
+        kb = kb_snapshot if kb_snapshot is not None else await fetch_live_kb()
         rec = first_recommendation(
             form, kb, skip_keys=_dismissed_kb_keys(dismissed_kb_recommendations)
         )
@@ -422,9 +431,13 @@ async def _kb_followup_response(
     warnings: list[str] | None = None,
     diff: list | None = None,
     dismissed_kb_recommendations: list[str] | None = None,
+    *,
+    kb_snapshot: list | None = None,
 ) -> GenerateOutcome:
     """If a published recommendation matches, ask before returning a proposal."""
-    follow = await _kb_followup_event(form, dismissed_kb_recommendations)
+    follow = await _kb_followup_event(
+        form, dismissed_kb_recommendations, kb_snapshot=kb_snapshot
+    )
     if not follow:
         return GenerateResponse(form=form, warnings=warnings or [], diff=diff)
     return ClarificationResponse(
@@ -461,6 +474,7 @@ async def _run_generate(
         result.warnings,
         None,
         dismissed_kb_recommendations=dismissed_kb_recommendations,
+        kb_snapshot=result.kb_snapshot,
     )
 
 
@@ -482,18 +496,23 @@ async def _run_edit(
 
     try:
         provider = get_provider()
+        fast_provider = get_fast_provider()
     except LLMError as exc:
         # Misconfigured provider (e.g. missing credentials) -> 422 with a clear
         # message rather than a 500.
         raise HTTPException(status_code=422, detail=str(exc))
 
     result = await run_edit_flow(
-        base_json, instruction, provider, target_field_ids=target_field_ids
+        base_json,
+        instruction,
+        provider,
+        target_field_ids=target_field_ids,
+        fast_provider=fast_provider,
     )
 
     if result.status is EditStatus.NEEDS_CLARIFICATION:
         return ClarificationResponse(
-            question="Which field did you mean?",
+            question=result.clarification_question or "Which field did you mean?",
             options=result.clarification,
             allow_all=False,
         )
@@ -506,6 +525,7 @@ async def _run_edit(
         result.warnings,
         result.diff,
         dismissed_kb_recommendations=dismissed_kb_recommendations,
+        kb_snapshot=result.kb_snapshot,
     )
 
 

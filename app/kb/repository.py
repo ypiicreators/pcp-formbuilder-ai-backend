@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo import UpdateOne
 
 from app.config import get_settings
 from app.kb.logic import snap
@@ -101,8 +102,12 @@ async def append_release(db: AsyncIOMotorDatabase, release: dict[str, Any]) -> N
 async def update_entries_live_versions(
     db: AsyncIOMotorDatabase, live_set: dict[str, int]
 ) -> None:
-    """After publish/rollback, sync liveVersion on every entry document."""
+    """After publish/rollback, sync liveVersion on every entry document in one bulk write."""
     keys = await db[ENTRIES].distinct("key")
-    for key in keys:
-        lv = live_set.get(key)
-        await db[ENTRIES].update_one({"key": key}, {"$set": {"liveVersion": lv}})
+    if not keys:
+        return
+    ops = [
+        UpdateOne({"key": key}, {"$set": {"liveVersion": live_set.get(key)}})
+        for key in keys
+    ]
+    await db[ENTRIES].bulk_write(ops, ordered=False)

@@ -37,10 +37,15 @@ from app.kb.binder import bind_kb_to_form
 from app.kb.identity import apply_kb_field_ids
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import build_kb_prompt_block
+from app.prompts.contract_select import get_system_prompt_for_request
 from app.prompts.system_prompt import get_system_prompt
 from app.prompts.user_prompts import build_nl_prompt, build_repair_prompt
 from app.providers.base import LLMError, LLMProvider
 from app.validation.validator import validate_form
+
+import logging
+
+logger = logging.getLogger("app.orchestration.generate_flow")
 
 #: Top-level metadata keys the AI must not own (plan v3 §0/§5). Stripped from the
 #: generated form so the output matches the sections-first contract; the admin
@@ -59,6 +64,7 @@ class GenerateResult:
     form: dict[str, Any] | None = None
     warnings: list[str] = dc_field(default_factory=list)
     errors: list[str] = dc_field(default_factory=list)
+    kb_snapshot: list[dict[str, Any]] | None = None
 
 
 async def run_generate_flow(
@@ -74,10 +80,19 @@ async def run_generate_flow(
     kb_snapshot = await fetch_live_kb()
     kb_block = build_kb_prompt_block(kb_snapshot, description, mode="generate")
 
-    system_prompt = get_system_prompt()
+    system_prompt, prompt_tier = get_system_prompt_for_request(
+        description, mode="generate"
+    )
     user_prompt = build_nl_prompt(description)
     if kb_block:
         user_prompt = f"{user_prompt}\n\n{kb_block}"
+
+    logger.info(
+        "generate_flow: tier=%s sys_chars=%d user_chars=%d",
+        prompt_tier,
+        len(system_prompt),
+        len(user_prompt),
+    )
 
     # --- First LLM call ---------------------------------------------------
     try:
@@ -88,7 +103,10 @@ async def run_generate_flow(
     outcome = _parse_and_validate(raw, kb_snapshot=kb_snapshot, user_text=description)
     if outcome.ok:
         return GenerateResult(
-            status=GenerateStatus.PROPOSAL, form=outcome.form, warnings=outcome.warnings
+            status=GenerateStatus.PROPOSAL,
+            form=outcome.form,
+            warnings=outcome.warnings,
+            kb_snapshot=kb_snapshot,
         )
 
     # --- Bounded repair ---------------------------------------------------
@@ -109,7 +127,10 @@ async def run_generate_flow(
         )
         if outcome.ok:
             return GenerateResult(
-                status=GenerateStatus.PROPOSAL, form=outcome.form, warnings=outcome.warnings
+                status=GenerateStatus.PROPOSAL,
+                form=outcome.form,
+                warnings=outcome.warnings,
+                kb_snapshot=kb_snapshot,
             )
         last_errors = outcome.errors
 

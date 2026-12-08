@@ -52,9 +52,17 @@ class Settings(BaseSettings):
     # Drop these into .env when credentials are available; no code change needed.
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5"
+    # Optional faster/cheaper model for slim edits & spec extraction; falls back
+    # to anthropic_model when empty.
+    anthropic_fast_model: str = ""
     anthropic_api_version: str = "2023-06-01"
     anthropic_base_url: str = "https://api.anthropic.com"
     anthropic_max_tokens: int = 8000
+
+    # --- Performance & token optimization -----------------------------------
+    # Strict zero-LLM fast path for unambiguous single-field trivial edits
+    # (pure rename label, toggle required/optional, remove isolated field).
+    edit_deterministic_fast_path: bool = True
 
     # --- MongoDB (KB store) -------------------------------------------------
     # Empty MONGO_URI = Mongo disabled; the app still runs, KB features stay off.
@@ -63,6 +71,13 @@ class Settings(BaseSettings):
     mongo_server_selection_timeout_ms: int = 5000
     # When true, the first KB API call seeds starter entries if no release exists.
     kb_seed_on_empty: bool = True
+    # In-memory TTL (seconds) for the live KB release snapshot (invalidated immediately
+    # on publish/rollback). Set to 0 to disable caching.
+    kb_cache_ttl_seconds: float = 30.0
+    # Hard budget on KB text injected into any single LLM prompt (protects latency
+    # and token usage as the KB grows to hundreds/thousands of entries).
+    kb_prompt_max_chars: int = 8000
+    kb_prompt_max_entries: int = 12
 
     # Higher cap for one-shot spec enrich (skeleton + dependencies) only.
     doc_spec_enrich_max_tokens: int = 24000

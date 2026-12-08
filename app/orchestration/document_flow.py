@@ -1,55 +1,37 @@
 """
-Document-mode orchestration — uploaded file -> whole form.
+Document-mode orchestration — uploaded file -> whole form (or adapted reference form).
 
-This is the third generation path, alongside generate (description -> form) and
-edit (form + instruction -> change-set). Here the admin uploads a source document
-(a field spec, requirement write-up, Word/PDF export, etc.) and the LLM builds
-Form Builder JSON for every section and field defined in that document — without
-summarizing or inventing a different form shape.
+Supports two major workflows:
+  1. Field-spec / application document (PDF, DOCX, image, plain text):
+     - Deterministic pipe-table parser -> skeleton -> slim enrich call (fast, low tokens).
+     - Layout-agnostic LLM spec extraction -> skeleton -> slim enrich call.
+     - When the admin's instruction asks to adapt the document ("design a similar form
+       with these changes / add X / remove Y"), the instruction overrides verbatim
+       fidelity so additions, removals, and renames are applied.
 
-Two input paths, chosen by file type:
-
-  PDF / PNG / JPEG / text  -> sent to the model as a native ATTACHMENT
-                              (Claude reads it directly), using build_doc_prompt.
-  DOCX                      -> text + tables EXTRACTED server-side (python-docx)
-                              and sent as TEXT, using build_doc_prompt_text_fallback.
-                              Claude can't read raw .docx bytes, and pure-Python
-                              extraction avoids any system dependency (no
-                              LibreOffice). Our form docs are digital Word files
-                              with a real text layer, so this is accurate.
-
-Pipeline (both paths):
-
-    file (+ optional instruction)
-        -> prepare input          # attachment OR extracted text
-        -> build system + doc prompt
-        -> provider.generate()    # FIRST call sends the file/text
-        -> parse JSON             # a full form
-        -> strip metadata         # sections-first output contract
-        -> validate_form (L1 + L2)
-        -> bounded repair         # TEXT-ONLY: the source is NOT re-sent
-        -> return the form
-
-Design choices:
-- The source is sent ONCE (first call). Repairs operate on the model's previous
-  text output + the validation errors — re-sending a multi-MB base64 document on
-  every repair would be slow and wasteful, and the model already "read" it.
-- Provider is INJECTABLE for testing; production passes the factory-built one.
-- The parse/strip/validate tail is intentionally identical to generate_flow so
-  the output contract is enforced the same way regardless of input mode.
+  2. Reference Form Builder JSON (`.json` or JSON text with a `"sections"` array):
+     - Blank / import instruction -> normalize, bind KB, validate (0 LLM tokens).
+     - Targeted change instruction ("similar form, remove X, rename Y, add Z") ->
+       runs the change-set edit pipeline directly against the reference JSON (preserving
+       all datasources, locales, validators, and dependencies) with automatic fallback
+       to full compact Reference-Adapt generation for broad redesigns.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from app.config import get_settings
+from app.core.compaction import compact_form
 from app.core.doc_content_gate import NOT_A_FORM_MESSAGE, document_is_not_a_form
 from app.core.doc_spec_parser import parse_field_spec_document
+from app.core.doc_trace import ensure_trace, stage
 from app.core.document_convert import (
     DocumentConversionError,
     PDF_PASSWORD_PROTECTED_MESSAGE,
@@ -58,8 +40,8 @@ from app.core.document_convert import (
     is_docx,
     is_pdf,
 )
+from app.core.form_autofix import ensure_form_l1_defaults
 from app.core.form_merge import merge_generated_sections
-from app.core.doc_trace import ensure_trace, stage
 from app.kb.binder import bind_kb_to_form
 from app.kb.identity import (
     apply_kb_field_ids,
@@ -70,17 +52,16 @@ from app.kb.identity import (
 )
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import KbPromptContext, build_kb_prompt_block
-
-# Reuse the exact generate-mode tail so the output contract stays identical.
+from app.orchestration.edit_flow import EditStatus, run_edit_flow
 from app.orchestration.generate_flow import (
     GenerateResult,
     GenerateStatus,
+    _METADATA_KEYS,
     _parse_and_validate,
 )
-from app.prompts.system_prompt import get_system_prompt
+from app.prompts.contract_select import get_system_prompt_for_request
 from app.prompts.user_prompts import (
-    build_doc_prompt,
-    build_doc_prompt_text_fallback,
+    build_reference_adapt_prompt,
     build_repair_prompt,
 )
 from app.providers.base import Attachment, LLMError, LLMProvider
@@ -107,24 +88,62 @@ _EXT_CONTENT_TYPE = {
     ".gif": "image/gif",
     ".webp": "image/webp",
     ".txt": "text/plain",
+    ".json": "application/json",
 }
 
-#: Hard upper bound on the attachment we send to the model. Keeps a single
-#: request from ballooning in tokens/latency. Claude's PDF limit is ~32MB.
+#: Hard upper bound on the attachment we send to the model.
 _MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024  # 15 MB
+
+# Detects instructions that treat the uploaded file as a reference baseline to adapt
+# rather than a verbatim spec ("similar form but...", "based on this with changes...").
+_REFERENCE_ADAPT_RE = re.compile(
+    r"\b("
+    r"similar|like\s+this|based\s+on|reference|same\s+as|copy\s+of|adapt|"
+    r"with\s+(?:these|following|some)\s+changes|but\s+(?:with|add|remove|change|replace|rename|without)|"
+    r"except|instead\s+of|without\s+(?:the\s+)?|only\s+include|only\s+keep|"
+    r"remove\s+|delete\s+|rename\s+|add\s+(?:a\s+|an\s+|one\s+|these\s+|extra\s+|new\s+)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Signals a broad redesign / brand-new service inspired by a reference JSON, where
+# full compact Reference-Adapt generation is cleaner than field-level change-sets.
+_BROAD_REDESIGN_RE = re.compile(
+    r"\b("
+    r"similar\s+form\s+for|new\s+form\s+for|design\s+(?:a\s+)?similar|create\s+(?:a\s+)?similar|"
+    r"redesign|adapt\s+for|for\s+(?:a\s+)?(?:different|another|new)\s+(?:service|scheme|department)|"
+    r"replace\s+all\s+sections|only\s+keep\s+these\s+fields"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_IMPORT_ONLY_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+)?(?:import|load|use|open|apply)(?:\s+this)?(?:\s+(?:form|json|file))?[.!?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def instruction_is_reference_adapt(instruction: str | None) -> bool:
+    """True when the admin wants to adapt/modify the uploaded document rather than copy verbatim."""
+    text = (instruction or "").strip()
+    if not text:
+        return False
+    return bool(_REFERENCE_ADAPT_RE.search(text))
 
 
 @dataclass
 class _Prepared:
     """
-    A normalised upload, resolved to exactly ONE of:
-      - `attachment`      : a native file to attach (PDF/image/text), OR
-      - `extracted_text`  : text pulled from a DOCX (text-fallback path).
+    A normalised upload, resolved to ONE of:
+      - `reference_form`  : a parsed Form Builder JSON object (`.json` upload)
+      - `attachment`      : a native file to attach (PDF/image/text)
+      - `extracted_text`  : text pulled from a DOCX or text-layer PDF
     `error` is set instead when the upload can't be used.
     """
 
     attachment: Attachment | None = None
     extracted_text: str | None = None
+    reference_form: dict[str, Any] | None = None
     warnings: list[str] = dc_field(default_factory=list)
     error: str | None = None
 
@@ -138,30 +157,38 @@ async def run_document_flow(
     *,
     base_form: dict[str, Any] | None = None,
     max_repair_attempts: int | None = None,
+    fast_provider: LLMProvider | None = None,
 ) -> GenerateResult:
     """
-    Generate a complete form from an uploaded document using `provider`.
+    Generate (or adapt) a complete form from an uploaded document or reference JSON.
 
-    When `base_form` is provided (admin already has a form on the canvas), the
-    newly generated sections are APPENDED onto that form so prior sections and
-    fields are preserved.
-
-    Returns a GenerateResult (same type generate-mode returns) so the route can
-    handle both paths uniformly.
+    When `base_form` is provided (admin already has a form on the canvas), newly
+    generated sections from a document are APPENDED onto that form so prior sections
+    and fields are preserved.
     """
     if max_repair_attempts is None:
         max_repair_attempts = get_settings().max_repair_attempts
 
-    flow_started = time.monotonic()
     append = base_form is not None
-
-    # --- Prepare the input (DOCX->text, or native attachment) -------------
     ensure_trace(logger, "document_flow", file=filename, bytes=len(file_bytes))
     prep_started = time.monotonic()
     prepared = _prepare_traced(file_bytes, filename, content_type)
     if prepared.error:
         logger.error("document_flow: upload rejected: %s", prepared.error)
         return GenerateResult(status=GenerateStatus.FAILED, errors=[prepared.error])
+
+    # --- Path 1: Reference Form JSON upload -------------------------------
+    if prepared.reference_form is not None:
+        return await _run_reference_form_flow(
+            prepared.reference_form,
+            instruction=instruction,
+            provider=provider,
+            fast_provider=fast_provider,
+            base_form=base_form,
+            max_repair_attempts=max_repair_attempts,
+            prep_warnings=prepared.warnings,
+        )
+
     not_form = document_is_not_a_form(prepared.extracted_text)
     if not_form:
         logger.warning("document_flow: rejected non-form document")
@@ -178,15 +205,23 @@ async def run_document_flow(
         append,
     )
 
-    parsed_spec = await _resolve_spec(prepared, instruction, provider)
+    adapt = instruction_is_reference_adapt(instruction)
+    extract_provider = fast_provider or provider
+    parsed_spec = await _resolve_spec(
+        prepared,
+        instruction,
+        extract_provider,
+        is_reference_adapt=adapt,
+    )
     if parsed_spec:
         logger.info(
-            "document_flow: spec enrich path sections=%d",
+            "document_flow: spec enrich path sections=%d adapt=%s",
             len(parsed_spec.sections),
+            adapt,
         )
         from app.orchestration import spec_enrich_flow
 
-        return await spec_enrich_flow.run_spec_enrich_flow(
+        result = await spec_enrich_flow.run_spec_enrich_flow(
             parsed_spec.sections,
             provider,
             instruction,
@@ -197,115 +232,17 @@ async def run_document_flow(
             cross_field_validators=parsed_spec.cross_field_validators,
             kb=kb_ctx,
         )
+        result.kb_snapshot = kb_snapshot
+        return result
 
     return GenerateResult(
         status=GenerateStatus.FAILED,
         errors=[
             "Could not extract a field list from this document. "
-            "Try a Word/PDF with a clearer text layer, or a field-spec table."
+            "Try a Word/PDF with a clearer text layer, a field-spec table, "
+            "or a reference Form Builder .json file."
         ],
     )
-
-    system_prompt = get_system_prompt()
-
-    # DOCX text path: no attachment, prompt carries the extracted text.
-    if prepared.extracted_text is not None:
-        user_prompt = _with_kb(
-            build_doc_prompt_text_fallback(
-                instruction, prepared.extracted_text, append_to_existing=append
-            ),
-            kb_block,
-        )
-        attachments: list[Attachment] | None = None
-    else:
-        # Native attachment path (PDF/image/text) — needs provider support.
-        if not provider.supports_document_input:
-            return GenerateResult(
-                status=GenerateStatus.FAILED,
-                errors=[
-                    "The active AI provider does not support document input. "
-                    "Upload a Word (.docx) file instead, or paste the form "
-                    "requirements as text."
-                ],
-            )
-        assert prepared.attachment is not None  # guaranteed when no error/text
-        user_prompt = _with_kb(
-            build_doc_prompt(instruction, append_to_existing=append), kb_block
-        )
-        attachments = [prepared.attachment]
-
-    # --- First LLM call: sends the file/text ------------------------------
-    try:
-        raw = await provider.generate(system_prompt, user_prompt, attachments=attachments)
-    except LLMError as exc:
-        return GenerateResult(status=GenerateStatus.FAILED, errors=[f"LLM call failed: {exc}"])
-
-    outcome = _parse_and_validate(raw)
-    if outcome.ok:
-        logger.info(
-            "document_flow: SUCCESS on first call, no repairs, total=%.1fs",
-            time.monotonic() - flow_started,
-        )
-        return finalize(
-            outcome.form, prepared.warnings + outcome.warnings, base_form
-        )
-
-    logger.info(
-        "document_flow: first output FAILED validation (%d errors) -> entering "
-        "repair loop (max=%d). Errors: %s",
-        len(outcome.errors),
-        max_repair_attempts,
-        "; ".join(outcome.errors)[:400],
-    )
-
-    # --- Bounded repair (TEXT-ONLY: the source is NOT re-sent) ------------
-    attempts = 0
-    last_errors = outcome.errors
-    last_raw = raw
-    while attempts < max_repair_attempts:
-        attempts += 1
-        repair_prompt = _with_kb(
-            build_repair_prompt(last_raw, last_errors, is_edit_mode=False), kb_block
-        )
-        try:
-            last_raw = await provider.generate(system_prompt, repair_prompt)
-        except LLMError as exc:
-            return GenerateResult(
-                status=GenerateStatus.FAILED, errors=[f"LLM repair call failed: {exc}"]
-            )
-        outcome = _parse_and_validate(last_raw)
-        if outcome.ok:
-            logger.info(
-                "document_flow: SUCCESS after %d repair(s), total=%.1fs",
-                attempts,
-                time.monotonic() - flow_started,
-            )
-            return finalize(
-                outcome.form, prepared.warnings + outcome.warnings, base_form
-            )
-        last_errors = outcome.errors
-
-    logger.info(
-        "document_flow: FAILED after %d repair(s), total=%.1fs",
-        attempts,
-        time.monotonic() - flow_started,
-    )
-    return GenerateResult(status=GenerateStatus.FAILED, errors=last_errors)
-
-
-# --- Streaming variant (SSE) ------------------------------------------------
-#
-# Same pipeline as run_document_flow, but the FIRST model call streams so the
-# UI can show progress. Emits a sequence of (event, payload) tuples:
-#
-#   ("delta",   str)        -> a raw text fragment as the model writes it
-#   ("done",    dict)       -> the validated, apply-ready form (terminal)
-#   ("error",   list[str])  -> unrecoverable errors (terminal)
-#
-# The delta fragments are for DISPLAY ONLY. Correctness still runs on the FULL
-# accumulated text once streaming ends: parse -> strip metadata -> validate ->
-# bounded repair (repairs are non-streaming, TEXT-ONLY, file not re-sent). The
-# caller only applies the form from the ("done", ...) event.
 
 
 async def run_document_flow_stream(
@@ -317,25 +254,51 @@ async def run_document_flow_stream(
     *,
     base_form: dict[str, Any] | None = None,
     max_repair_attempts: int | None = None,
+    fast_provider: LLMProvider | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
-    """Stream a document-mode generation as (event, payload) tuples."""
+    """Stream document-mode generation or reference-JSON adaptation as (event, payload) tuples."""
     if max_repair_attempts is None:
         max_repair_attempts = get_settings().max_repair_attempts
 
-    flow_started = time.monotonic()
-    append = base_form is not None
-
     from app.orchestration.progress import event as progress_event
 
-    yield progress_event("read", "Reading your document…")
+    yield progress_event("read", "Reading your upload…")
 
-    # --- Prepare input ----------------------------------------------------
     ensure_trace(logger, "document_flow(stream)", file=filename, bytes=len(file_bytes))
     prepared = _prepare_traced(file_bytes, filename, content_type)
     if prepared.error:
         logger.error("document_flow(stream): upload rejected: %s", prepared.error)
         yield ("error", [prepared.error])
         return
+
+    # --- Path 1: Reference Form JSON upload -------------------------------
+    if prepared.reference_form is not None:
+        sec_count = len(prepared.reference_form.get("sections") or [])
+        yield progress_event(
+            "read",
+            f"Loaded reference form JSON ({sec_count} section{'s' if sec_count != 1 else ''})…",
+            sections=sec_count,
+        )
+        if (instruction or "").strip() and not _IMPORT_ONLY_RE.match(instruction or ""):
+            yield progress_event(
+                "build",
+                "Adapting the reference form with your requested changes…",
+            )
+        result = await _run_reference_form_flow(
+            prepared.reference_form,
+            instruction=instruction,
+            provider=provider,
+            fast_provider=fast_provider,
+            base_form=base_form,
+            max_repair_attempts=max_repair_attempts,
+            prep_warnings=prepared.warnings,
+        )
+        if result.status is GenerateStatus.FAILED:
+            yield ("error", result.errors)
+        else:
+            yield ("done", result.form or {})
+        return
+
     not_form = document_is_not_a_form(prepared.extracted_text)
     if not_form:
         logger.warning("document_flow(stream): rejected non-form document")
@@ -343,19 +306,41 @@ async def run_document_flow_stream(
         return
 
     yield progress_event("read", "Extracting fields and sections…")
-    kb_snapshot, kb_block, kb_ctx = await _load_kb_traced(instruction, prepared)
+    kb_snapshot, _kb_block, kb_ctx = await _load_kb_traced(instruction, prepared)
     finalize = _timed_finalize(
         _kb_bound_finalize(_finalize_document_result, kb_snapshot, instruction)
     )
 
-    parsed_spec = _parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None
+    adapt = instruction_is_reference_adapt(instruction)
+    extract_provider = fast_provider or provider
+
+    # When the admin wants to adapt/modify a doc ("similar form but remove X, add Y"),
+    # use LLM spec extraction so the instruction can add/remove/rename sections cleanly
+    # instead of forcing verbatim pipe-table parsing.
+    parsed_spec = (
+        None
+        if adapt
+        else (_parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None)
+    )
     if parsed_spec is None:
-        yield progress_event("spec", "Understanding the document structure…")
-        parsed_spec = await _extract_spec_traced(prepared, instruction, provider)
+        yield progress_event(
+            "spec",
+            "Adapting document structure to your instructions…"
+            if adapt
+            else "Understanding the document structure…",
+        )
+        parsed_spec = await _extract_spec_traced(
+            prepared,
+            instruction,
+            extract_provider,
+            is_reference_adapt=adapt,
+        )
+
     if parsed_spec:
         logger.info(
-            "document_flow(stream): spec enrich path sections=%d",
+            "document_flow(stream): spec enrich path sections=%d adapt=%s",
             len(parsed_spec.sections),
+            adapt,
         )
         from app.orchestration import spec_enrich_flow
 
@@ -388,149 +373,147 @@ async def run_document_flow_stream(
         "error",
         [
             "Could not extract a field list from this document. "
-            "Try a Word/PDF with a clearer text layer, or a field-spec table."
+            "Try a Word/PDF with a clearer text layer, a field-spec table, "
+            "or a reference Form Builder .json file."
         ],
     )
-    return
 
-    # If streaming isn't supported, fall back to the non-streaming flow and
-    # emit its result as a single terminal event (no deltas).
-    if not getattr(provider, "supports_streaming", False):
-        result = await run_document_flow(
-            file_bytes, filename, content_type, instruction, provider,
-            base_form=base_form,
+
+# --- Reference Form JSON flow -----------------------------------------------
+
+
+async def _run_reference_form_flow(
+    reference_form: dict[str, Any],
+    *,
+    instruction: str | None,
+    provider: LLMProvider,
+    fast_provider: LLMProvider | None,
+    base_form: dict[str, Any] | None,
+    max_repair_attempts: int,
+    prep_warnings: list[str],
+) -> GenerateResult:
+    """Adapt an uploaded Form Builder JSON reference according to `instruction`."""
+    cleaned_ref = {k: v for k, v in reference_form.items() if k not in _METADATA_KEYS}
+    ensure_form_l1_defaults(cleaned_ref)
+    kb_snapshot = await fetch_live_kb()
+    text = (instruction or "").strip()
+
+    # Case A: blank or "import/load this" -> zero-LLM direct load!
+    if not text or _IMPORT_ONLY_RE.match(text):
+        bound, kb_warnings = (
+            bind_kb_to_form(cleaned_ref, kb_snapshot, text)
+            if kb_snapshot
+            else (cleaned_ref, [])
+        )
+        res = _finalize_document_result(bound, prep_warnings + kb_warnings, base_form)
+        res.kb_snapshot = kb_snapshot
+        return res
+
+    # Case B: targeted delta on the reference JSON -> use the change-set edit
+    # pipeline directly! Keeps all rich datasources, locales, validators intact
+    # while using a fraction of the tokens of full-form regeneration.
+    if not _BROAD_REDESIGN_RE.search(text):
+        edit_res = await run_edit_flow(
+            cleaned_ref,
+            text,
+            provider,
             max_repair_attempts=max_repair_attempts,
+            fast_provider=fast_provider,
         )
-        if result.status is GenerateStatus.FAILED:
-            yield ("error", result.errors)
-        else:
-            yield ("done", result.form or {})
-        return
-
-    system_prompt = get_system_prompt()
-
-    if prepared.extracted_text is not None:
-        user_prompt = _with_kb(
-            build_doc_prompt_text_fallback(
-                instruction, prepared.extracted_text, append_to_existing=append
-            ),
-            kb_block,
-        )
-        attachments: list[Attachment] | None = None
-    else:
-        if not provider.supports_document_input:
-            yield (
-                "error",
-                [
-                    "The active AI provider does not support document input. "
-                    "Upload a Word (.docx) file instead, or paste the form "
-                    "requirements as text."
-                ],
+        if edit_res.status is EditStatus.PROPOSAL and edit_res.form is not None:
+            logger.info(
+                "document_flow: reference JSON adapted via change-set edit_flow (%s)",
+                edit_res.context_level,
             )
-            return
-        assert prepared.attachment is not None
-        user_prompt = _with_kb(
-            build_doc_prompt(instruction, append_to_existing=append), kb_block
-        )
-        attachments = [prepared.attachment]
-
-    yield progress_event("build", "Building the form from your document…")
-
-    # --- First call: STREAM, accumulating the full text -------------------
-    chunks: list[str] = []
-    last_beat = time.monotonic()
-    try:
-        async for fragment in provider.generate_stream(
-            system_prompt, user_prompt, attachments=attachments
-        ):
-            chunks.append(fragment)
-            yield ("delta", fragment)
-            now = time.monotonic()
-            if now - last_beat >= 15:
-                last_beat = now
-                yield progress_event(
-                    "build",
-                    "Still building the form from your document…",
-                )
-    except LLMError as exc:
-        yield ("error", [f"LLM call failed: {exc}"])
-        return
-
-    raw = "".join(chunks)
-    yield progress_event("validate", "Checking fields and validation…")
-    outcome = _parse_and_validate(raw)
-    if outcome.ok:
+            return GenerateResult(
+                status=GenerateStatus.PROPOSAL,
+                form=edit_res.form,
+                warnings=prep_warnings + edit_res.warnings,
+                kb_snapshot=edit_res.kb_snapshot or kb_snapshot,
+            )
         logger.info(
-            "document_flow(stream): SUCCESS on first call, total=%.1fs",
-            time.monotonic() - flow_started,
+            "document_flow: reference JSON edit_flow returned %s -> falling back to Reference-Adapt LLM",
+            edit_res.status.value,
         )
-        yield progress_event("finalize", "Applying platform field rules…")
-        finalized = finalize(
-            outcome.form, prepared.warnings + outcome.warnings, base_form
-        )
-        if finalized.status is GenerateStatus.FAILED:
-            yield ("error", finalized.errors)
-        else:
-            yield ("done", finalized.form or {})
-        return
+
+    # Case C: broad redesign ("design a similar form for X with these changes...")
+    # -> compact reference skeleton + full delta instruction + KB + bounded repair.
+    ref_compact = compact_form(cleaned_ref)
+    canvas_compact = compact_form(base_form) if base_form else None
+    kb_block = build_kb_prompt_block(kb_snapshot, text, mode="generate")
+    system_prompt, tier = get_system_prompt_for_request(
+        text, mode="generate", form=ref_compact
+    )
+    user_prompt = build_reference_adapt_prompt(
+        ref_compact,
+        text,
+        current_canvas_compact=canvas_compact,
+    )
+    if kb_block:
+        user_prompt = f"{user_prompt}\n\n{kb_block}"
 
     logger.info(
-        "document_flow(stream): first output FAILED validation (%d errors) -> "
-        "repair loop (max=%d)",
-        len(outcome.errors),
-        max_repair_attempts,
+        "document_flow: reference adapt LLM tier=%s sys_chars=%d user_chars=%d",
+        tier,
+        len(system_prompt),
+        len(user_prompt),
     )
 
-    # --- Bounded repair (non-streaming, TEXT-ONLY) ------------------------
+    try:
+        raw = await provider.generate(system_prompt, user_prompt)
+    except LLMError as exc:
+        return GenerateResult(
+            status=GenerateStatus.FAILED, errors=[f"LLM call failed: {exc}"]
+        )
+
+    outcome = _parse_and_validate(raw, kb_snapshot=kb_snapshot, user_text=text)
+    if outcome.ok and outcome.form:
+        return GenerateResult(
+            status=GenerateStatus.PROPOSAL,
+            form=outcome.form,
+            warnings=prep_warnings + outcome.warnings,
+            kb_snapshot=kb_snapshot,
+        )
+
     attempts = 0
     last_errors = outcome.errors
     last_raw = raw
     while attempts < max_repair_attempts:
         attempts += 1
-        yield progress_event(
-            "repair",
-            f"Optimizing the generated form (attempt {attempts} of {max_repair_attempts})…",
-        )
-        repair_prompt = _with_kb(
-            build_repair_prompt(last_raw, last_errors, is_edit_mode=False), kb_block
-        )
+        repair_prompt = build_repair_prompt(last_raw, last_errors, is_edit_mode=False)
         try:
             last_raw = await provider.generate(system_prompt, repair_prompt)
         except LLMError as exc:
-            yield ("error", [f"LLM repair call failed: {exc}"])
-            return
-        outcome = _parse_and_validate(last_raw)
-        if outcome.ok:
-            logger.info(
-                "document_flow(stream): SUCCESS after %d repair(s), total=%.1fs",
-                attempts,
-                time.monotonic() - flow_started,
+            return GenerateResult(
+                status=GenerateStatus.FAILED,
+                errors=[f"LLM repair call failed: {exc}"],
             )
-            yield progress_event("finalize", "Applying platform field rules…")
-            finalized = finalize(
-                outcome.form, prepared.warnings + outcome.warnings, base_form
+        outcome = _parse_and_validate(last_raw, kb_snapshot=kb_snapshot, user_text=text)
+        if outcome.ok and outcome.form:
+            return GenerateResult(
+                status=GenerateStatus.PROPOSAL,
+                form=outcome.form,
+                warnings=prep_warnings + outcome.warnings,
+                kb_snapshot=kb_snapshot,
             )
-            if finalized.status is GenerateStatus.FAILED:
-                yield ("error", finalized.errors)
-            else:
-                yield ("done", finalized.form or {})
-            return
         last_errors = outcome.errors
 
-    logger.info(
-        "document_flow(stream): FAILED after %d repair(s), total=%.1fs",
-        attempts,
-        time.monotonic() - flow_started,
-    )
-    yield ("error", last_errors)
+    return GenerateResult(status=GenerateStatus.FAILED, errors=last_errors)
 
 
-def _prepare_traced(file_bytes: bytes, filename: str, content_type: str | None) -> _Prepared:
+# --- Internal tracing / spec helpers ----------------------------------------
+
+
+def _prepare_traced(
+    file_bytes: bytes, filename: str, content_type: str | None
+) -> _Prepared:
     with stage(logger, "prepare_upload", file=filename, bytes=len(file_bytes)) as st:
         prepared = prepare_document_upload(file_bytes, filename, content_type)
         st["path"] = (
             "rejected"
             if prepared.error
+            else "reference_json"
+            if prepared.reference_form is not None
             else "docx_text"
             if prepared.extracted_text is not None
             else "attachment"
@@ -557,7 +540,10 @@ async def _load_kb_traced(instruction: str | None, prepared: _Prepared):
         if pinned:
             logger.info(
                 "document_flow: KB identity fields: %s",
-                ", ".join(f'{e["payload"]["id"]} ({e["payload"].get("type")}) from {e["key"]}' for e in pinned),
+                ", ".join(
+                    f'{e["payload"]["id"]} ({e["payload"].get("type")}) from {e["key"]}'
+                    for e in pinned
+                ),
             )
         else:
             logger.warning(
@@ -591,7 +577,13 @@ def _parse_spec_traced(text: str | None):
         return parsed
 
 
-async def _extract_spec_traced(prepared: _Prepared, instruction: str | None, provider: LLMProvider):
+async def _extract_spec_traced(
+    prepared: _Prepared,
+    instruction: str | None,
+    provider: LLMProvider,
+    *,
+    is_reference_adapt: bool = False,
+):
     """Layout-agnostic fallback: model lists sections/fields, then enrich runs as usual."""
     from app.orchestration.spec_extract_flow import extract_spec_from_document
 
@@ -601,6 +593,7 @@ async def _extract_spec_traced(prepared: _Prepared, instruction: str | None, pro
         extracted_text=prepared.extracted_text,
         instruction=instruction,
         attachments=attachments,
+        is_reference_adapt=is_reference_adapt,
     )
     if parsed is None:
         logger.warning(
@@ -610,11 +603,23 @@ async def _extract_spec_traced(prepared: _Prepared, instruction: str | None, pro
     return parsed
 
 
-async def _resolve_spec(prepared: _Prepared, instruction: str | None, provider: LLMProvider):
-    parsed = _parse_spec_traced(prepared.extracted_text)
-    if parsed is not None:
-        return parsed
-    return await _extract_spec_traced(prepared, instruction, provider)
+async def _resolve_spec(
+    prepared: _Prepared,
+    instruction: str | None,
+    provider: LLMProvider,
+    *,
+    is_reference_adapt: bool = False,
+):
+    if not is_reference_adapt:
+        parsed = _parse_spec_traced(prepared.extracted_text)
+        if parsed is not None:
+            return parsed
+    return await _extract_spec_traced(
+        prepared,
+        instruction,
+        provider,
+        is_reference_adapt=is_reference_adapt,
+    )
 
 
 def _timed_finalize(finalize):
@@ -627,7 +632,8 @@ def _timed_finalize(finalize):
             st["warnings"] = len(result.warnings or [])
             if result.status is GenerateStatus.FAILED:
                 logger.error(
-                    "document_flow: finalize FAILED: %s", " | ".join(result.errors)[:800]
+                    "document_flow: finalize FAILED: %s",
+                    " | ".join(result.errors)[:800],
                 )
             return result
 
@@ -639,7 +645,9 @@ def _with_kb(prompt: str, kb_block: str) -> str:
     return f"{prompt}\n\n{kb_block}" if kb_block else prompt
 
 
-def _kb_bound_finalize(finalize, kb_snapshot: list[dict[str, Any]], user_text: str | None):
+def _kb_bound_finalize(
+    finalize, kb_snapshot: list[dict[str, Any]], user_text: str | None
+):
     """
     Wrap a finalizer so the generated form gets live KB datasources (e.g. the
     District list for State) before it is merged or returned.
@@ -654,9 +662,6 @@ def _kb_bound_finalize(finalize, kb_snapshot: list[dict[str, Any]], user_text: s
             return finalize(generated, warnings, base_form)
         extra: list[str] = []
         if kb_snapshot:
-            # Canonical ids first (safety net for the section fallback / repairs): later
-            # steps and the cascade resolution then see the KB ids. Ids already on the
-            # canvas are reserved so an append never creates a duplicate.
             generated, id_warnings = apply_kb_field_ids(
                 generated, kb_snapshot, reserved_ids=form_field_ids(base_form)
             )
@@ -682,18 +687,17 @@ def _finalize_document_result(
     warnings: list[str],
     base_form: dict[str, Any] | None,
 ) -> GenerateResult:
-    """
-    If a base form was supplied, append generated sections onto it; otherwise
-    return the generated form as-is.
-    """
-    if generated is None:
+    """Return `generated` as-is (fresh canvas) or appended onto `base_form`."""
+    if not generated:
         return GenerateResult(
             status=GenerateStatus.FAILED,
             errors=["Document generation produced no form."],
         )
     if base_form is None:
         return GenerateResult(
-            status=GenerateStatus.PROPOSAL, form=generated, warnings=warnings
+            status=GenerateStatus.PROPOSAL,
+            form=generated,
+            warnings=warnings,
         )
     try:
         merged, merge_warnings = merge_generated_sections(base_form, generated)
@@ -709,6 +713,41 @@ def _finalize_document_result(
 # --- Internal: normalise the upload -----------------------------------------
 
 
+def _try_parse_reference_form_json(
+    file_bytes: bytes, *, explicit_json: bool
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse an uploaded `.json` (or JSON-shaped `.txt`) as a Form Builder JSON object."""
+    try:
+        raw_text = file_bytes.decode("utf-8-sig").strip()
+    except UnicodeDecodeError:
+        return (
+            None,
+            "Uploaded JSON file must be valid UTF-8 text." if explicit_json else None,
+        )
+    if not raw_text.startswith("{"):
+        return (
+            None,
+            "Uploaded JSON must be a Form Builder object with a 'sections' array."
+            if explicit_json
+            else None,
+        )
+    try:
+        obj = json.loads(raw_text)
+    except ValueError as exc:
+        return (
+            None,
+            f"Uploaded JSON is not valid JSON: {exc}" if explicit_json else None,
+        )
+    if isinstance(obj, dict) and isinstance(obj.get("sections"), list):
+        return obj, None
+    if explicit_json:
+        return (
+            None,
+            "Uploaded JSON must be a Form Builder object containing a 'sections' array.",
+        )
+    return None, None
+
+
 def prepare_document_upload(
     file_bytes: bytes, filename: str, content_type: str | None
 ) -> _Prepared:
@@ -716,15 +755,30 @@ def prepare_document_upload(
     Route a raw upload to the right input path.
 
     - Empty file       -> error.
-    - DOCX             -> extract text+tables (python-docx); on failure, surface
-                          the reason. No system dependency.
-    - PDF/image/text   -> native attachment, inferring the type from the
-                          extension when the browser sends a generic type.
+    - JSON form        -> parsed reference Form Builder JSON.
+    - DOCX             -> extract text+tables (python-docx); no system dependency.
+    - PDF/image/text   -> text-layer extract (PDF) or native attachment.
     - Anything else    -> error listing what's supported.
-    - Oversized attachment -> error.
     """
     if not file_bytes:
         return _Prepared(error="The uploaded file is empty.")
+
+    ext = Path(filename or "").suffix.lower()
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    explicit_json = ext == ".json" or ctype == "application/json"
+
+    # Reference Form Builder JSON (explicit .json or JSON-formatted .txt)
+    if explicit_json or ext == ".txt" or ctype == "text/plain":
+        ref_form, json_err = _try_parse_reference_form_json(
+            file_bytes, explicit_json=explicit_json
+        )
+        if json_err:
+            return _Prepared(error=json_err)
+        if ref_form is not None:
+            return _Prepared(
+                reference_form=ref_form,
+                warnings=["Loaded uploaded Form Builder JSON as reference."],
+            )
 
     # DOCX: extract text server-side and take the text-fallback path.
     if is_docx(filename, content_type):
@@ -759,18 +813,16 @@ def prepare_document_upload(
                 )
 
     # Native attachment path. Resolve the type, falling back to the extension.
-    ctype = (content_type or "").split(";")[0].strip().lower()
     if ctype not in _NATIVE_CONTENT_TYPES:
-        ext = Path(filename or "").suffix.lower()
         inferred = _EXT_CONTENT_TYPE.get(ext)
-        if inferred:
+        if inferred and inferred in _NATIVE_CONTENT_TYPES:
             ctype = inferred
 
     if ctype not in _NATIVE_CONTENT_TYPES:
         return _Prepared(
             error=(
                 f"Unsupported file type ({content_type or 'unknown'}). Supported: "
-                "PDF, Word (.docx), PNG, JPEG, or plain text."
+                "PDF, Word (.docx), PNG, JPEG, plain text, or Form Builder JSON (.json)."
             )
         )
 

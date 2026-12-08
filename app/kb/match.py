@@ -16,6 +16,74 @@ MODE_MAP = {
 
 OPTION_FIELD_TYPES = frozenset({"select", "multiselect", "radio", "checkbox"})
 
+# Natural-language synonyms for field types so prompts like "gender dropdown"
+# score higher on select-typed entries without needing keyword spam in the KB.
+_FIELD_TYPE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "select": ("dropdown", "drop-down", "drop down", "select", "list"),
+    "multiselect": ("multi-select", "multiselect", "multi select"),
+    "radio": ("radio", "yes/no", "yes or no"),
+    "checkbox": ("checkbox", "check box", "tick"),
+    "pincode": ("pincode", "pin code", "postal code"),
+    "phone": ("phone", "mobile", "contact number"),
+    "file": ("upload", "attachment", "document", "file"),
+    "live_capture": ("photo", "photograph", "selfie", "camera", "live capture"),
+    "date": ("date", "dob", "date of birth", "calendar"),
+}
+
+
+def _score_entry(
+    e: dict[str, Any],
+    text_l: str,
+    mode_key: str,
+) -> tuple[bool, int]:
+    """Return (matched, relevance_score) for a single KB entry."""
+    # Follow-up questions and insert bundles are consumed by the
+    # recommendation engine, not injected into the LLM prompt.
+    if e.get("kind") in ("recommendation", "bundle"):
+        return False, 0
+    # Edit: policies only. API/template payloads in the prompt cause the
+    # model to restamp datasources/validators on every matching field.
+    # Bind still applies those entries onto *new* fields after addField.
+    if mode_key == "edit" and e.get("kind") in ("api_endpoint", "template"):
+        return False, 0
+    applies = e.get("appliesTo") or {}
+    modes = applies.get("modes") or []
+    if modes and mode_key not in modes:
+        return False, 0
+
+    keywords = [str(k).lower() for k in (applies.get("keywords") or []) if k]
+    field_types = [str(ft).lower() for ft in (applies.get("fieldTypes") or []) if ft]
+    key_l = str(e.get("key") or "").lower()
+
+    key_hit = bool(key_l and key_l in text_l)
+    kw_hits = sum(1 for k in keywords if k in text_l)
+    ft_hits = 0
+    for ft in field_types:
+        syns = _FIELD_TYPE_SYNONYMS.get(ft, (ft,))
+        if ft in text_l or any(s in text_l for s in syns):
+            ft_hits += 1
+
+    if e.get("kind") == "policy":
+        # Policies with only fieldTypes (no keywords) are global rules for those
+        # controls — include them on every form AI call (e.g. integer option values),
+        # but rank explicit keyword/fieldType hits higher so budgets keep the most
+        # relevant rules when the KB grows large.
+        if key_hit or kw_hits or ft_hits or not keywords:
+            score = (
+                (100 if key_hit else 0)
+                + kw_hits * 25
+                + ft_hits * 12
+                + (5 if not keywords and not field_types else 3)
+            )
+            return True, score
+        return False, 0
+
+    if key_hit or kw_hits or ft_hits:
+        score = (100 if key_hit else 0) + kw_hits * 25 + ft_hits * 10
+        return True, score
+
+    return False, 0
+
 
 def select_kb_entries(
     entries: list[dict[str, Any]],
@@ -23,50 +91,20 @@ def select_kb_entries(
     *,
     mode: str = "generate",
 ) -> list[dict[str, Any]]:
-    """Return entries whose appliesTo filters match the prompt (and mode)."""
+    """Return entries whose appliesTo filters match the prompt (and mode), ranked by relevance."""
     if not entries:
         return []
     text_l = (text or "").lower()
     mode_key = MODE_MAP.get(mode, mode)
 
-    selected: list[dict[str, Any]] = []
-    for e in entries:
-        # Follow-up questions and insert bundles are consumed by the
-        # recommendation engine, not injected into the LLM prompt.
-        if e.get("kind") in ("recommendation", "bundle"):
-            continue
-        # Edit: policies only. API/template payloads in the prompt cause the
-        # model to restamp datasources/validators on every matching field.
-        # Bind still applies those entries onto *new* fields after addField.
-        if mode_key == "edit" and e.get("kind") in ("api_endpoint", "template"):
-            continue
-        applies = e.get("appliesTo") or {}
-        modes = applies.get("modes") or []
-        if modes and mode_key not in modes:
-            continue
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, e in enumerate(entries):
+        matched, score = _score_entry(e, text_l, mode_key)
+        if matched:
+            scored.append((score, -idx, e))
 
-        keywords = [str(k).lower() for k in (applies.get("keywords") or [])]
-        field_types = applies.get("fieldTypes") or []
-
-        keyword_hit = any(k in text_l for k in keywords if k)
-        field_type_hit = any(ft.lower() in text_l for ft in field_types if ft)
-
-        if e.get("kind") == "policy":
-            # Policies with only fieldTypes (no keywords) are global rules for those
-            # controls — include them on every form AI call (e.g. integer option values).
-            if (
-                keyword_hit
-                or field_type_hit
-                or (not keywords and not field_types)
-                or (not keywords and field_types)
-            ):
-                selected.append(e)
-            continue
-
-        if keyword_hit or field_type_hit or e.get("key", "").lower() in text_l:
-            selected.append(e)
-
-    return selected
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [e for _, _, e in scored]
 
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")

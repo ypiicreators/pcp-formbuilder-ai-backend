@@ -92,6 +92,7 @@ async def extract_spec_from_document(
     extracted_text: str | None,
     instruction: str | None,
     attachments: list[Attachment] | None = None,
+    is_reference_adapt: bool = False,
 ) -> ParsedFieldSpec | None:
     """Ask the model for a canonical spec. Returns None if the output is unusable."""
     if not (extracted_text or "").strip() and not attachments:
@@ -100,7 +101,11 @@ async def extract_spec_from_document(
     if blocked:
         logger.warning("spec_extract: skipped LLM (%s)", blocked)
         return None
-    user = build_spec_extract_user_prompt(instruction, extracted_text=extracted_text)
+    user = build_spec_extract_user_prompt(
+        instruction,
+        extracted_text=extracted_text,
+        is_reference_adapt=is_reference_adapt,
+    )
     settings = get_settings()
     caps = [settings.doc_spec_extract_max_tokens]
     retry_cap = settings.doc_spec_extract_retry_max_tokens

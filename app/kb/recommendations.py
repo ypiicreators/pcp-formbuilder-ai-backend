@@ -63,8 +63,9 @@ def _entry_by_key(entries: list[dict[str, Any]], key: str) -> dict[str, Any] | N
     return None
 
 
-def _eval_atom(atom: dict[str, Any], form: dict[str, Any]) -> bool:
-    index = build_index(form)
+def _eval_atom(atom: dict[str, Any], form: dict[str, Any], index=None) -> bool:
+    if index is None:
+        index = build_index(form)
     ids = index.all_field_ids()
 
     if "missingFieldId" in atom:
@@ -118,32 +119,34 @@ def _eval_atom(atom: dict[str, Any], form: dict[str, Any]) -> bool:
     return True
 
 
-def _eval_when(when: Any, form: dict[str, Any]) -> bool:
+def _eval_when(when: Any, form: dict[str, Any], index=None) -> bool:
     if not isinstance(when, dict) or not when:
         return False
+    if index is None:
+        index = build_index(form)
     if "allOf" in when:
         items = when["allOf"]
         if not isinstance(items, list) or not items:
             return False
-        if not all(_eval_when(i, form) if isinstance(i, dict) else False for i in items):
+        if not all(_eval_when(i, form, index) if isinstance(i, dict) else False for i in items):
             return False
         rest = {k: v for k, v in when.items() if k != "allOf"}
-        return _eval_when(rest, form) if rest else True
+        return _eval_when(rest, form, index) if rest else True
     if "anyOf" in when:
         items = when["anyOf"]
         if not isinstance(items, list) or not any(
-            isinstance(i, dict) and _eval_when(i, form) for i in items
+            isinstance(i, dict) and _eval_when(i, form, index) for i in items
         ):
             return False
         rest = {k: v for k, v in when.items() if k != "anyOf"}
-        return _eval_when(rest, form) if rest else True
+        return _eval_when(rest, form, index) if rest else True
     if "not" in when:
         inner = when["not"]
-        if isinstance(inner, dict) and _eval_when(inner, form):
+        if isinstance(inner, dict) and _eval_when(inner, form, index):
             return False
         rest = {k: v for k, v in when.items() if k != "not"}
-        return _eval_when(rest, form) if rest else True
-    return _eval_atom(when, form)
+        return _eval_when(rest, form, index) if rest else True
+    return _eval_atom(when, form, index)
 
 
 def _form_references_id(form: dict[str, Any], fid: str) -> bool:
@@ -179,12 +182,13 @@ def matching_recommendations(
         except (TypeError, ValueError):
             return 0
 
+    index = build_index(form)
     out: list[dict[str, Any]] = []
     for rec in sorted(recs, key=prio, reverse=True):
         payload = rec.get("payload")
         if not isinstance(payload, dict):
             continue
-        if _eval_when(_followup_when(payload), form):
+        if _eval_when(_followup_when(payload), form, index):
             out.append(rec)
     return out
 

@@ -8,6 +8,7 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.kb import repository as repo
+from app.kb.loader import invalidate_kb_cache
 from app.kb.logic import pending_of, snap, to_entry, to_release
 from app.kb.schemas import (
     KbChangeType,
@@ -241,6 +242,7 @@ async def publish(
         "liveSet": live_set,
     }
     await repo.append_release(db, release)
+    invalidate_kb_cache()
     return to_release(release, is_current=True)
 
 
@@ -295,4 +297,5 @@ async def rollback(db: AsyncIOMotorDatabase, release_id: str, *, actor: str) -> 
     }
     await repo.append_release(db, release)
     await repo.update_entries_live_versions(db, live_set)
+    invalidate_kb_cache()
     return to_release(release, is_current=True)

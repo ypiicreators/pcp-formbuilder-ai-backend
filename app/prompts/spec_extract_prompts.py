@@ -37,20 +37,29 @@ def build_spec_extract_user_prompt(
     instruction: str | None,
     *,
     extracted_text: str | None = None,
+    is_reference_adapt: bool = False,
 ) -> str:
     admin = (instruction or "").strip()
     admin_block = f'ADMIN NOTE:\n"""\n{admin}\n"""\n\n' if admin else ""
+    adapt_rules = (
+        "REFERENCE ADAPTATION MODE: The uploaded document is a REFERENCE baseline. "
+        "The ADMIN NOTE overrides the document: INCLUDE any extra sections/fields "
+        "the admin asks to add, OMIT any sections/fields the admin asks to remove "
+        "or exclude, and APPLY any renames or field-type changes requested.\n\n"
+        if is_reference_adapt and admin
+        else ""
+    )
     if extracted_text and extracted_text.strip():
         return (
-            f"{admin_block}"
+            f"{admin_block}{adapt_rules}"
             "The text below was extracted from the uploaded document. "
-            "List every section and field it defines.\n\n"
+            "List the sections and fields needed.\n\n"
             'DOCUMENT:\n"""\n'
             f"{extracted_text.strip()}\n"
             '"""\n'
         )
     return (
-        f"{admin_block}"
+        f"{admin_block}{adapt_rules}"
         "The source document is ATTACHED. Read its tables, lists, and headings "
-        "and list every section and field it defines.\n"
+        "and list the sections and fields needed.\n"
     )

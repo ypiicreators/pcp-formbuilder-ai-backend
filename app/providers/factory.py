@@ -16,7 +16,7 @@ from app.providers.azure_openai import AzureOpenAIProvider
 from app.providers.base import LLMError, LLMProvider
 
 
-def build_provider() -> LLMProvider:
+def build_provider(*, model_override: str | None = None) -> LLMProvider:
     """Construct the provider named by settings.llm_provider."""
     settings = get_settings()
     provider_name = settings.llm_provider.lower().strip()
@@ -24,7 +24,7 @@ def build_provider() -> LLMProvider:
     if provider_name == "anthropic":
         return AnthropicProvider(
             api_key=settings.anthropic_api_key,
-            model=settings.anthropic_model,
+            model=(model_override or settings.anthropic_model).strip(),
             api_version=settings.anthropic_api_version,
             base_url=settings.anthropic_base_url,
             max_tokens=settings.anthropic_max_tokens,
@@ -49,3 +49,21 @@ def build_provider() -> LLMProvider:
 def get_provider() -> LLMProvider:
     """Return a cached provider instance (built once per process)."""
     return build_provider()
+
+
+@lru_cache
+def get_fast_provider() -> LLMProvider:
+    """Return a faster/cheaper provider for simple edits & spec extraction.
+
+    When ANTHROPIC_FAST_MODEL is unset (or matches ANTHROPIC_MODEL), reuses
+    `get_provider()` so there is zero configuration overhead.
+    """
+    settings = get_settings()
+    fast_model = (settings.anthropic_fast_model or "").strip()
+    if (
+        settings.llm_provider.lower().strip() == "anthropic"
+        and fast_model
+        and fast_model != settings.anthropic_model.strip()
+    ):
+        return build_provider(model_override=fast_model)
+    return get_provider()

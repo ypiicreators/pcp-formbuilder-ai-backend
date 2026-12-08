@@ -953,6 +953,12 @@ def _apply_one(op: Op, form: dict) -> str:
             node["api_config"] = _merge_api_config(
                 existing if isinstance(existing, dict) else {}, op.value
             )
+        elif (
+            op.property in ("label", "placeholder", "description")
+            and isinstance(op.value, dict)
+            and isinstance(node.get(op.property), dict)
+        ):
+            node[op.property] = {**node[op.property], **op.value}
         else:
             node[op.property] = op.value
         return op.field_id
@@ -963,7 +969,14 @@ def _apply_one(op: Op, form: dict) -> str:
 
     if op.type is OpType.SET_SECTION_PROP:
         section = _find_section(form, op.section_id)
-        section[op.property] = op.value
+        if (
+            op.property in ("title", "description")
+            and isinstance(op.value, dict)
+            and isinstance(section.get(op.property), dict)
+        ):
+            section[op.property] = {**section[op.property], **op.value}
+        else:
+            section[op.property] = op.value
         return op.section_id
 
     if op.type is OpType.UNSET_SECTION_PROP:

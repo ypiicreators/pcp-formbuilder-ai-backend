@@ -172,6 +172,129 @@ class Resolution:
 #: A candidate must score at least this to be considered a real match.
 MIN_SCORE = 0.5
 
+#: Max options returned in a clarification chip list (keeps UI scannable).
+MAX_CLARIFICATION_OPTIONS = 12
+
+# --- Intent-aware target-clause extraction ----------------------------------
+# When an admin writes "change the label of Applicant Mobile to Primary Contact
+# Number" or "rename father name as Guardian Name", the new value after "to/as"
+# must NOT pollute target scoring (otherwise coverage drops below MIN_SCORE and
+# the resolver misses the field or fails to offer selectable candidates).
+
+_LABEL_CHANGE_WITH_TARGET_RE = re.compile(
+    r"\b(?:change|update|edit|modify|set|rename)\s+"
+    r"(?:the\s+)?(?:(?:field\s+)?label\s+(?:of|for)\s+|field\s+)?"
+    r"(?P<target>.+?)\s+(?:label\s+)?(?:to|as|into)\s+(?P<new_val>.+)$",
+    re.IGNORECASE,
+)
+
+_LABEL_CHANGE_NO_TARGET_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+)?(?:change|update|edit|modify|set|rename)\s+"
+    r"(?:the\s+|a\s+)?(?:field(?:'s)?\s+)?label\s*(?:to|as|into)\s+.+$",
+    re.IGNORECASE,
+)
+
+_FIELD_SCOPED_EDIT_VERB_RE = re.compile(
+    r"\b(rename|relabel|label|mandatory|required|optional|unrequired|"
+    r"remove|delete|drop|hide|show|disable|enable|readonly|read-only)\b",
+    re.IGNORECASE,
+)
+
+_ADD_OR_SECTION_INTENT_RE = re.compile(
+    r"\b(add|create|insert|new)\s+(?:a\s+|an\s+|one\s+|the\s+)?(?:section|sub[- ]?section|field|column|table)\b",
+    re.IGNORECASE,
+)
+
+_IN_SECTION_RE = re.compile(
+    r"\bin\s+(?:the\s+)?(?P<sec>[a-z0-9][a-z0-9\s_-]{1,40}?)(?:\s+section)?(?:\s*[,.;]|$|\s+(?:to|as|make|set|change|rename|update))",
+    re.IGNORECASE,
+)
+
+
+def extract_target_clause(prompt: str) -> str:
+    """Return the portion of `prompt` that refers to the target field, stripping new-value text.
+
+    For example:
+      "Change the label of Applicant Mobile to Primary Contact Number"
+        -> "Applicant Mobile"
+      "Rename father_name to Guardian Full Name"
+        -> "father_name"
+      "Change the field label to Full Name"
+        -> ""   (no target named)
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    if _LABEL_CHANGE_NO_TARGET_RE.match(text):
+        return ""
+    m = _LABEL_CHANGE_WITH_TARGET_RE.search(text)
+    if m:
+        target = m.group("target").strip(" \"'`.,:;")
+        # Strip trailing "field" / "label" filler
+        target = re.sub(r"\b(?:field|label)\s*$", "", target, flags=re.I).strip()
+        if target.lower() in {"the", "a", "an", "this", "that", "it", "field", "label", ""}:
+            return ""
+        return target
+    return text
+
+
+def _section_scoped_entries(index: FormIndex, prompt: str) -> list[FieldEntry]:
+    """If `prompt` mentions an existing section title/id, return fields in that section."""
+    text_l = (prompt or "").lower()
+    if not text_l:
+        return []
+    matched_sections: set[str] = set()
+    for e in index.fields.values():
+        path_l = (e.path or "").lower()
+        sec_id = (e.section_id or "").lower()
+        if sec_id and len(sec_id) >= 3 and re.search(rf"\b{re.escape(sec_id)}\b", text_l):
+            matched_sections.add(e.section_id)
+        elif path_l:
+            # Match full section title segment (e.g. "in basic details")
+            for seg in (p.strip() for p in path_l.split(">")):
+                if len(seg) >= 4 and seg in text_l:
+                    matched_sections.add(e.section_id)
+    if not matched_sections:
+        return []
+    return [e for e in index.fields.values() if e.section_id in matched_sections]
+
+
+def _partial_label_candidates(
+    entries: list[FieldEntry], target_clause: str
+) -> list[Candidate]:
+    """Fallback partial / substring matcher when strict coverage drops below MIN_SCORE."""
+    clause_l = (target_clause or "").strip().lower()
+    terms = _content_tokens(clause_l)
+    if not terms:
+        return []
+
+    hits: list[Candidate] = []
+    for e in entries:
+        label_en = _label_en(e).lower()
+        fid_l = e.id.lower()
+        id_terms = set(_tokens(e.id))
+        label_terms = _content_tokens(label_en)
+        all_field_terms = id_terms | label_terms
+
+        overlap = terms & all_field_terms
+        substr_hit = any(
+            len(t) >= 3 and (t in label_en or t in fid_l) for t in terms
+        )
+        if not overlap and not substr_hit:
+            continue
+
+        covered = len(overlap)
+        score = (covered / len(terms)) if terms else 0.0
+        if clause_l and len(clause_l) >= 3 and (clause_l in label_en or clause_l in fid_l):
+            score += 0.6
+        elif substr_hit and score == 0.0:
+            score = 0.35
+            covered = 1
+        hits.append(Candidate(entry=e, score=score, covered_count=covered))
+
+    hits.sort(key=lambda c: (c.covered_count, c.score), reverse=True)
+    return hits
+
 
 def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     """
@@ -180,42 +303,107 @@ def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     Decision logic (correctness-first, plan v3 §7.5, §7.6):
       0. EXACT ID MATCH (highest priority): if the prompt literally contains a
          token equal to a field id (e.g. "make mobile_number required"), resolve
-         directly to that field. An id is unique by definition, so naming one is
-         the most precise instruction possible and must win over fuzzy label
-         matching. Multiple distinct ids named -> ALL.
-      1. Otherwise score every field by id/label term overlap; keep >= MIN_SCORE.
-      2. NONE if nothing matches.
+         directly to that field. Multiple distinct ids named -> ALL.
+      1. Extract target clause (strips "to <new label>" on rename/label edits)
+         and score fields by id/label term overlap; keep >= MIN_SCORE.
+      2. If nothing meets MIN_SCORE on a field-scoped edit (e.g. label change),
+         run partial/substring matching so matching fields are offered as
+         selectable clarification chips rather than guessing or failing.
       3. ALL if the prompt has explicit "all ... fields" intent.
       4. Otherwise the winner must DOMINATE on term coverage; ties -> AMBIGUOUS.
     """
     # --- Step 0: exact field-id mention -----------------------------------
-    id_hits = _exact_id_hits(index, prompt)
+    # Check target clause first so renaming a field to a string that happens
+    # to collide with another id doesn't mis-target.
+    target_clause = extract_target_clause(prompt)
+    id_hits = _exact_id_hits(index, target_clause) if target_clause else []
+    if not id_hits and target_clause == (prompt or "").strip():
+        id_hits = _exact_id_hits(index, prompt)
     if len(id_hits) == 1:
         return Resolution(
             outcome=Outcome.UNIQUE,
             candidates=[Candidate(entry=id_hits[0], score=99.0, covered_count=99)],
         )
     if len(id_hits) > 1:
-        # The admin named several concrete ids -> treat all as targets.
         return Resolution(
             outcome=Outcome.ALL,
             candidates=[Candidate(entry=e, score=99.0, covered_count=99) for e in id_hits],
         )
 
-    prompt_terms = _content_tokens(prompt)
+    all_entries = list(index.fields.values())
+    if not all_entries:
+        return Resolution(outcome=Outcome.NONE)
+
+    scoped_entries = _section_scoped_entries(index, prompt)
+    pool = scoped_entries if scoped_entries else all_entries
+
+    # Explicit label change with NO target named ("change field label to Full Name")
+    # -> offer selectable options immediately instead of guessing.
+    if not target_clause and _LABEL_CHANGE_NO_TARGET_RE.match((prompt or "").strip()):
+        return Resolution(
+            outcome=Outcome.AMBIGUOUS,
+            candidates=[
+                Candidate(entry=e, score=0.5, covered_count=0)
+                for e in pool[:MAX_CLARIFICATION_OPTIONS]
+            ],
+        )
+
+    prompt_terms = _content_tokens(target_clause or prompt)
     scored: list[Candidate] = []
-    for e in index.fields.values():
+    for e in pool:
         parts = _score_field_parts(e, prompt_terms)
         if parts.score >= MIN_SCORE:
-            scored.append(Candidate(entry=e, score=parts.score,
-                                    covered_count=parts.covered_count))
+            scored.append(
+                Candidate(
+                    entry=e,
+                    score=parts.score,
+                    covered_count=parts.covered_count,
+                )
+            )
+
+    # If section-scoped search found nothing, widen to the whole form.
+    if not scored and scoped_entries:
+        for e in all_entries:
+            parts = _score_field_parts(e, prompt_terms)
+            if parts.score >= MIN_SCORE:
+                scored.append(
+                    Candidate(
+                        entry=e,
+                        score=parts.score,
+                        covered_count=parts.covered_count,
+                    )
+                )
 
     matches = sorted(scored, key=lambda c: (c.covered_count, c.score), reverse=True)
+
+    # --- Step 1b: fuzzy / partial fallback for field-scoped edits ---------
+    if not matches and _FIELD_SCOPED_EDIT_VERB_RE.search(prompt or "") and not _ADD_OR_SECTION_INTENT_RE.search(prompt or ""):
+        partial = _partial_label_candidates(pool, target_clause or prompt)
+        if not partial and scoped_entries:
+            partial = _partial_label_candidates(all_entries, target_clause or prompt)
+        if len(partial) == 1 and partial[0].score >= 0.4:
+            return Resolution(outcome=Outcome.UNIQUE, candidates=[partial[0]])
+        if len(partial) >= 2:
+            # Offer all reasonable contenders as selectable chips!
+            top_cov = partial[0].covered_count
+            contenders = [c for c in partial if c.covered_count >= max(1, top_cov - 1)]
+            return Resolution(
+                outcome=Outcome.AMBIGUOUS,
+                candidates=contenders[:MAX_CLARIFICATION_OPTIONS],
+            )
+        # If user asked to rename/change a label and nothing matched even partially,
+        # offer selectable fields when the form is reasonably sized.
+        if re.search(r"\b(label|rename|relabel)\b", prompt or "", re.I) and len(pool) <= MAX_CLARIFICATION_OPTIONS:
+            return Resolution(
+                outcome=Outcome.AMBIGUOUS,
+                candidates=[Candidate(entry=e, score=0.1, covered_count=0) for e in pool],
+            )
+        return Resolution(outcome=Outcome.NONE)
+
     if not matches:
         return Resolution(outcome=Outcome.NONE)
 
     if _ALL_INTENT_RE.search(prompt):
-        # Every match sharing the top coverage tier is a target.
         top_cov = matches[0].covered_count
         return Resolution(
             outcome=Outcome.ALL,
@@ -239,7 +427,10 @@ def resolve_target(index: FormIndex, prompt: str) -> Resolution:
         if frozenset(_content_tokens(_label_en(c.entry))) == prompt_key
     ]
     if len(exact_label) >= 2:
-        return Resolution(outcome=Outcome.AMBIGUOUS, candidates=exact_label)
+        return Resolution(
+            outcome=Outcome.AMBIGUOUS,
+            candidates=exact_label[:MAX_CLARIFICATION_OPTIONS],
+        )
 
     # Otherwise break the tie by weighted score (exact-match boosts).
     top_score = contenders[0].score
@@ -247,8 +438,11 @@ def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     if len(best_by_score) == 1:
         return Resolution(outcome=Outcome.UNIQUE, candidates=[best_by_score[0]])
 
-    # Genuine tie => ask the admin.
-    return Resolution(outcome=Outcome.AMBIGUOUS, candidates=best_by_score)
+    # Genuine tie => ask the admin with selectable chips.
+    return Resolution(
+        outcome=Outcome.AMBIGUOUS,
+        candidates=best_by_score[:MAX_CLARIFICATION_OPTIONS],
+    )
 
 
 # --- Helpers ----------------------------------------------------------------

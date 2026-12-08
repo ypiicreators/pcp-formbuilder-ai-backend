@@ -235,7 +235,8 @@ def build_edit_prompt(
     production JSON. The full form stays server-side; the change-set is applied
     to it there. Reference fields by the ids shown in the context.
     """
-    context_text = json.dumps(context, indent=2, ensure_ascii=False)
+    # Compact JSON saves ~30% tokens vs indent=2 while remaining unambiguous to LLMs.
+    context_text = json.dumps(context, separators=(",", ":"), ensure_ascii=False)
     section_hint = _section_ids_hint(context)
     target_section = ""
     if target_field_ids:
@@ -247,153 +248,110 @@ The user explicitly selected and attached the following field(s) for this edit:
 
 Apply the requested changes specifically to the target field(s) listed above. Do not modify other fields unless strictly necessary due to dependency rules.
 """
+
+    hay = f"{instruction}\n{context_text}".lower()
+    has_table = any(
+        k in hay
+        for k in (
+            '"table"', '"computed_table"', '"verification"',
+            "table", "column", "showtotal", "show total", "show as tag", "showastag",
+            "rowkey", "minrows", "maxrows", "rowvalidator", "tablevalidator",
+        )
+    )
+    has_api = any(
+        k in hay
+        for k in (
+            "api_trigger", "api trigger", "api_config", "datasource",
+            "lock_filled", "lookup", "endpoint", "api",
+        )
+    )
+    has_advanced = any(
+        k in hay
+        for k in (
+            "ocr", "ekyc", "e-kyc", "aadhaar", "aadhar", "computed_table",
+            "computation", "form_field", "default value", "autofill", "pre-fill",
+            "prefill", "transliterat", "visiblewhen", "show ", "hide ", "when ",
+        )
+    )
+
+    ops_lines = [
+        '  { "op": "setProp",         "fieldId": "<id>", "property": "<name>", "value": <any> },',
+        '  { "op": "unsetProp",       "fieldId": "<id>", "property": "<name>" },',
+        '  { "op": "setSectionProp",  "sectionId": "<section_id>", "property": "<name>", "value": <any> },',
+        '  { "op": "unsetSectionProp","sectionId": "<section_id>", "property": "<name>" },',
+        '  { "op": "addOption",       "fieldId": "<select_id>", "value": { "value": 1, "label": { "en": "<text>" } } },',
+        '  { "op": "removeOption",    "fieldId": "<select_id>", "optionValue": <val> },',
+        '  { "op": "addSection",      "sectionId": "<new_section_id>", "value": { "id": "<new_section_id>", "title": { "en": "<Title>" } } },',
+        '  { "op": "addField",        "sectionId": "<section_id>", "value": { "id": "<new_id>", "type": "<FieldType>", "label": { "en": "<text>" } } },',
+        '  { "op": "removeField",     "fieldId": "<id>" },',
+        '  { "op": "moveField",       "fieldId": "<id>", "afterFieldId": "<existing_id>" } // or "sectionId": "<section_id>"',
+    ]
+    if has_table:
+        ops_lines.extend(
+            [
+                '  { "op": "setColumnProp",   "tableId": "<table_id>", "fieldId": "<column_id>", "property": "<name>", "value": <any> },',
+                '  { "op": "unsetColumnProp", "tableId": "<table_id>", "fieldId": "<column_id>", "property": "<name>" },',
+                '  { "op": "addColumn",       "tableId": "<table_id>", "value": { "id": "<col_id>", "type": "<TableColumnType>", "label": { "en": "<text>" }, "required"?: boolean } },',
+                '  { "op": "removeColumn",    "tableId": "<table_id>", "fieldId": "<column_id>" },',
+                '  { "op": "moveColumn",      "tableId": "<table_id>", "fieldId": "<column_id>", "afterFieldId": "<existing_column_id>" }',
+            ]
+        )
+    ops_block = "[\n" + "\n".join(ops_lines) + "\n]"
+
+    extra_rules: list[str] = []
+    if has_advanced:
+        extra_rules.append(
+            '- Show/hide a SECTION: setSectionProp "visibleWhen" on sectionId; '
+            'show/hide a FIELD: setProp "visibleWhen" on fieldId. Values MUST be arrays of option values '
+            '(e.g. {"search_method":["PROPERTY_ID","SCHEME_NAME"]}).\n'
+            '- "Enable Default Value" / static pre-fill on form load: setProp "autoFillWhen" with '
+            '{"field":"form_load","value":"true","source":{"type":"static","value":"<val>"}} (NO "defaultValue" key).\n'
+            '- File OCR: setProp OCR=true AND doc_type (aadhaar|pan|passport|driving_license|voter_id) plus allowedTypes/maxSizeMB.\n'
+            '- eKYC fill: setProp source + autoFillFormAadharEkyc. Computed table: setProp computation (never formula).'
+        )
+    if has_api:
+        extra_rules.append(
+            '- Dropdown from API: setProp datasource {"url","method","payload"}; never use datasource for static lists.\n'
+            '- API lookup button: setProp trigger_mode + api_config (endpoint required) on api_trigger. '
+            'For field locking, emit ONE setProp property "api_config" with partial keys '
+            '(lock_filled_fields: bool, lock_filled_fields_conditional: "id1,id2") — server merges with existing api_config.'
+        )
+    if has_table:
+        extra_rules.append(
+            '- Table row actions/keys/validators use setProp on the TABLE fieldId '
+            '(disableAddRow, disableEdit, disableDelete, disableEditWhen, disableDeleteWhen, '
+            'rowKey, rowKeyStrategy, rowValidators, tableValidators, enableListColumns, listColumns, minRows, maxRows).\n'
+            '- Column flags use setColumnProp (showAsTag, dynamicId, showTotal, transliteration, transliterationField, '
+            'options, conditionalAutoFillWhen, minValue, maxValue, maxLength, datasource, OCR, doc_type, allowedTypes, format, requiredExpression, api_config, button_props).\n'
+            '- To ADD columns use addColumn on tableId (NEVER addField; NEVER replace the whole columns array).\n'
+            '- Options from another table: setColumnProp datasource {"type":"form_field","sourceField":"<tableId>","valueKey":"<col>"}.\n'
+            '- "Enable transliteration" on a table: addColumn sibling "<source>_pa" if missing, then setColumnProp transliteration=true and transliterationField="<source>_pa" on the SOURCE column.\n'
+            '- "Show Total Sum" / total sum: ONLY when asked for a sum of a named column, setColumnProp showTotal=true on that NUMBER column (change type to number first if needed). NEVER set showTotal on the table field itself.'
+        )
+
+    extra_block = ("\n" + "\n".join(extra_rules)) if extra_rules else ""
+
     return f"""\
 MODE: edit_existing
 
-You are given a COMPACT VIEW of an existing Form Builder form (ids, types, and
-structure only -- not the full form) and an instruction. Produce a CHANGE-SET: a
-JSON array of ID-ANCHORED operations describing ONLY the deltas the instruction
-requires. Reference every target by its ID, never by position. Do not restate the
-form. Do not touch anything the instruction did not mention.
+Given a COMPACT VIEW of an existing Form Builder form (ids, types, labels, structure)
+and an instruction, produce a JSON array of ID-ANCHORED change-set operations describing
+ONLY the deltas requested. Reference targets by ID, never position. Do not restate the form.
 
 SUPPORTED OPERATIONS (use only these):
-[
-  {{ "op": "setProp",        "fieldId": "<id>", "property": "<name>", "value": <any> }},
-  {{ "op": "unsetProp",      "fieldId": "<id>", "property": "<name>" }},
-  {{ "op": "setSectionProp", "sectionId": "<section_id>", "property": "<name>", "value": <any> }},
-  {{ "op": "unsetSectionProp","sectionId": "<section_id>", "property": "<name>" }},
-  {{ "op": "setColumnProp",  "tableId": "<table_id>", "fieldId": "<column_id>",
-     "property": "<name>", "value": <any> }},
-  {{ "op": "unsetColumnProp","tableId": "<table_id>", "fieldId": "<column_id>",
-     "property": "<name>" }},
-  {{ "op": "addOption",      "fieldId": "<select_id>",
-     "value": {{ "value": "<opt_value>", "label": {{ "en": "<text>" }} }} }},
-  {{ "op": "removeOption",   "fieldId": "<select_id>", "optionValue": "<opt_value>" }},
-  {{ "op": "addSection",     "sectionId": "<new_section_id>",
-     "value": {{ "id": "<new_section_id>", "title": {{ "en": "<Section title>" }} }} }},
-  {{ "op": "addField",       "sectionId": "<section_id>",
-     "value": {{ "id": "<new_id>", "type": "<FieldType>", "label": {{ "en": "<text>" }} }} }},
-  {{ "op": "removeField",    "fieldId": "<id>" }},
-  {{ "op": "moveField",      "fieldId": "<id>", "afterFieldId": "<existing_id>" }},
-  {{ "op": "moveField",      "fieldId": "<id>", "sectionId": "<section_id>" }},
-  {{ "op": "addColumn",      "tableId": "<table_id>",
-     "value": {{ "id": "<column_id>", "type": "<TableColumnType>", "label": {{ "en": "<text>" }},
-                "required"?: boolean }} }},
-  {{ "op": "removeColumn",   "tableId": "<table_id>", "fieldId": "<column_id>" }},
-  {{ "op": "moveColumn",     "tableId": "<table_id>", "fieldId": "<column_id>",
-     "afterFieldId": "<existing_column_id>" }}
-]
+{ops_block}
 
 RULES:
-- Every fieldId / tableId / sectionId MUST exist in the COMPACT VIEW below, EXCEPT:
-  a brand-new section from addSection, a new field from addField, or a new column
-  from addColumn. For a NEW section, emit addSection BEFORE addField to that sectionId.
-  For extra fields in an EXISTING section, use that section's exact id from the list below.
-- Never invent operation names. There is no updateColumn / updateField /
-  updateSection. To change a property, use setProp (field), setSectionProp
-  (section), or setColumnProp (table column).
-- Place / move / reorder an EXISTING field: use moveField. Same section:
-  {{ "op": "moveField", "fieldId": "village", "afterFieldId": "region" }}
-  Into a NEW section (keep the same field id — never addField a copy):
-  {{ "op": "addSection", "sectionId": "declaration",
-     "value": {{ "id": "declaration", "title": {{ "en": "Declaration" }} }} }},
-  {{ "op": "moveField", "fieldId": "declaration", "sectionId": "declaration" }}
-  addSection value.fields MUST be empty when moving existing fields. Do NOT
-  addField with an id that already exists. Do NOT remove+re-add (that drops
-  config). A section id may match a field id (e.g. both "declaration").
-- Never change a field's "id" or its "order" (these are protected). Never
-  replace a section's "fields" / "subSections" arrays with setSectionProp.
-- Never edit top-level metadata (serviceCode, title, description, category, version).
-- setProp / setSectionProp replace ONE property -- never re-emit a whole field
-  or section (that drops locales).
-- Show/hide a SECTION when a radio/select has a value: setSectionProp
-  "visibleWhen" on that sectionId. Values MUST be arrays of option values from
-  the compact view. "Any option selected" means list EVERY option value of the
-  watched field. Example:
-  {{ "op": "setSectionProp", "sectionId": "property_detail",
-     "property": "visibleWhen",
-     "value": {{ "search_method": ["PROPERTY_ID", "SCHEME_NAME"] }} }}
-- Show/hide a FIELD the same way with setProp "visibleWhen" on the fieldId.
-  Do NOT use addColumn / addField for visibility.
-- "Enable Default Value" / static default / pre-fill on form load for a FIELD:
-  setProp "autoFillWhen" on that fieldId. There is NO "defaultValue" property.
-  Shape (matches the Form Builder "Enable Default Value" checkbox):
-  {{ "op": "setProp", "fieldId": "scheme_name", "property": "autoFillWhen",
-     "value": {{ "field": "form_load", "value": "true",
-                 "source": {{ "type": "static", "value": "test schme 8" }} }} }}
-  Do this once per field. Do NOT invent a summary table, description block, or
-  new fields to "show" the values — put autoFillWhen on the existing fields.
-  Optional: also setProp "readonly": true if the user asked to lock the value.
-- If a field shows "features" (e.g. visibleWhen, conditionalAutoFillWhen), respect
-  those relationships when changing it.
-- For table fields: row actions, keys, and validators are setProp on the TABLE
-  fieldId (disableAddRow, disableEdit, disableDelete, disableEditWhen,
-  disableDeleteWhen, rowKey, rowKeyStrategy, rowValidators, tableValidators,
-  enableListColumns, listColumns, minRows, maxRows).
-- Column flags use setColumnProp (showAsTag, dynamicId, showTotal,
-  transliteration, transliterationField, options, conditionalAutoFillWhen,
-  minValue, maxValue, maxLength, datasource, OCR, doc_type, allowedTypes,
-  format, requiredExpression, api_config, button_props).
-- File OCR: setProp OCR=true AND doc_type (aadhaar|pan|passport|driving_license|voter_id)
-  plus allowedTypes / maxSizeMB on the file field. Live capture does not use OCR.
-- API lookup button: setProp trigger_mode + api_config (endpoint required) on
-  api_trigger, or setColumnProp on an _api_trigger/button column.
-- API trigger field locking (Config panel: "Lock all fields" / "Lock specific
-  fields conditionally") lives under api_config on the api_trigger field:
-  lock_filled_fields=true locks every auto-filled field; omit/false unchecks it.
-  lock_filled_fields_conditional is a comma-separated list of form field ids to
-  lock after success. Use api_config_summary.auto_fill_target_field_ids in the
-  compact view (values from auto_fill_mapping) when the user asks to list targets.
-  Emit ONE setProp per api_trigger with property "api_config" and a PARTIAL value
-  object containing only keys you change (e.g. lock_filled_fields: false,
-  lock_filled_fields_conditional: "id1,id2,...") — the server merges into the
-  existing api_config and keeps endpoint, payload_mapping, auto_fill_mapping, etc.
-  Uncheck "lock all": set lock_filled_fields to false. Enable specific lock:
-  set lock_filled_fields_conditional to the comma-separated target field ids.
-- Computed table: setProp computation (operation, source_table, match_key) —
-  never formula.
-- Options from another table: setColumnProp datasource
-  {{ "type": "form_field", "sourceField": "<tableId>", "valueKey": "<col>" }}.
-- eKYC fill: setProp source to the eKYC type and autoFillFormAadharEkyc to Name/DOB/...
-- Dropdown from API: setProp datasource {{ "url", "method", "payload" }}; do not
-  use datasource for a hardcoded list.
-- Static data on table columns: setColumnProp "options" on EACH column (or put
-  "options" inside the addColumn value). If the user says static data / static
-  options on ALL columns, emit options for every select/radio/multiselect
-  column they named; if they listed values for a text column, change its type
-  to select and set options. Never use datasource for a hardcoded list.
-  For a static DEFAULT value (pre-fill), setColumnProp conditionalAutoFillWhen
-  with autoFill.source "static".
-- To ADD columns (city, state, country, a Punjabi pair, etc.) you MUST use
-  addColumn on the table id. NEVER use addField for a table column. NEVER
-  replace the whole "columns" array with setProp (that drops existing config).
-  addColumn requires "tableId" AND a column "value" object with id+type.
-  Do not emit addColumn unless the instruction asks to add a table column.
-- "Enable transliteration" on a table: do NOT set transliteration on the table
-  field itself. Pick the primary text/English column, addColumn a sibling
-  {{ "id": "<source>_pa", "type": "text", "label": {{ "en": "<Source> (Punjabi)" }} }}
-  if it does not already exist, then setColumnProp transliteration=true and
-  transliterationField="<source>_pa" on the SOURCE column.
-- "Show as tag": setColumnProp showAsTag=true on the intended column (status,
-  type, etc. — if unspecified, the last select/text status-like column).
-- "Show Total Sum" / total sum / grand total of a table column: ONLY when the
-  instruction explicitly asks for a sum/total of a named column (e.g. income),
-  setColumnProp showTotal=true on that NUMBER column (or include
-  "showTotal": true in the addColumn value when creating it). If the column is
-  not type number, change it to number first (setColumnProp "type": "number")
-  then set showTotal. NEVER enable showTotal on columns the user did not ask
-  to sum. NEVER put showTotal on the table field itself.
-- Do not return an empty array when the instruction asks to add, enable, or
-  configure something.
-- If the instruction says to REMOVE / DELETE a field, you MUST emit removeField
-  for that field's id. Do not substitute a property edit (transliteration,
-  required, visibleWhen, etc.) for a removal. "Remove select member" means
-  remove the field whose label/id refers to member selection (e.g. profile_member).
-- Mandatory / non-mandatory / optional / required: setProp "required" to true or
-  false on each named field. Use unsetProp "required" only when optional should
-  clear the flag. Apply every field the instruction names; do not edit unrelated ids.
-- Address ONLY what this instruction asks for — do not add transliteration or
-  other features unless explicitly requested.
+- Every fieldId / tableId / sectionId MUST exist in COMPACT VIEW, except new ids from addSection/addField/addColumn. For a new section, emit addSection BEFORE addField.
+- Never invent op names (no updateField/updateColumn/updateSection).
+- Move/reorder an existing field: use moveField (afterFieldId or sectionId). When moving to a new section, emit addSection with empty fields then moveField — never duplicate an id or remove+re-add.
+- Never change a field's "id" or "order", never replace section "fields"/"subSections" via setSectionProp, and never edit top-level metadata.
+- setProp / setSectionProp replace ONE property only (never re-emit a whole field/section).
+- For label change, emit setProp property "label" with {{"en":"<New Label>"}} (server preserves existing pa/hi locales if omitted, or pass them if provided).
+- Mandatory/required/optional: setProp "required" to true or false (or unsetProp "required").
+- Remove/delete a field: emit removeField for that field's id.
+- Respect existing "features" markers (e.g. visibleWhen, dependsOn). Address ONLY what the instruction asks for.
+- Do not return an empty array when asked to add, enable, or change something.{extra_block}
 - Output the JSON array ONLY. No markdown fences, no commentary.
 {target_section}{section_hint}
 COMPACT VIEW OF THE FORM:
@@ -402,6 +360,60 @@ COMPACT VIEW OF THE FORM:
 \"\"\"
 
 INSTRUCTION:
+\"\"\"
+{instruction.strip()}
+\"\"\"
+"""
+
+
+def build_reference_adapt_prompt(
+    reference_compact: dict,
+    instruction: str,
+    *,
+    current_canvas_compact: dict | None = None,
+) -> str:
+    """
+    Mode D -- Reference Form Adaptation ("design a similar form with these changes").
+
+    Given an existing/reference Form Builder JSON (compacted to stay token-efficient)
+    plus the admin's delta instruction, produce a complete Form Builder form JSON
+    that adapts the reference according to the admin's requested changes.
+    """
+    ref_text = json.dumps(reference_compact, separators=(",", ":"), ensure_ascii=False)
+    canvas_block = ""
+    if current_canvas_compact:
+        canvas_text = json.dumps(
+            current_canvas_compact, separators=(",", ":"), ensure_ascii=False
+        )
+        canvas_block = f"""
+EXISTING CANVAS FORM (keep compatible / avoid duplicate ids if appending):
+\"\"\"
+{canvas_text}
+\"\"\"
+"""
+    return f"""\
+MODE: adapt_from_reference_form
+
+The admin uploaded an EXISTING / REFERENCE Form Builder JSON and wants a similar
+form adapted with the changes described in ADMIN INSTRUCTION below.
+
+RULES:
+- Use the REFERENCE FORM as the structural baseline (section organization, naming
+  conventions, field types, dependencies, validations, options/datasources).
+- ADMIN INSTRUCTION ALWAYS OVERRIDES the reference form: apply every requested
+  addition, removal, rename, reorder, type change, or new section/field.
+- Preserve sensible conventions from the reference (e.g. integer option values 1,2,3...,
+  localized labels {{"en": "..."}}, valid visibleWhen/dependsOn references, KB datasources).
+- Never leave dangling references to fields you removed or renamed.
+- Output a complete, valid Form Builder JSON object with a "sections" array (no top-level
+  metadata keys like serviceCode/title/description/category/version).
+- Output JSON only. No markdown fences, no prose.
+
+REFERENCE FORM (compact structure):
+\"\"\"
+{ref_text}
+\"\"\"{canvas_block}
+ADMIN INSTRUCTION:
 \"\"\"
 {instruction.strip()}
 \"\"\"
