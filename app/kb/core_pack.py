@@ -408,6 +408,38 @@ APIS: list[KbCreateInput] = [
         payload=_geo("{municipality}", 74),
     ),
     _entry(
+        "ref.marital_status_api",
+        KbKind.api_endpoint,
+        "Marital status dropdown",
+        "Marital status list from GetRelationMappingList (RefType MaritalStatus). "
+        "Bind onto a marital_status select; do not use static options.",
+        ["marital_status", "marital status", "marital"],
+        field_types=_SELECT,
+        payload={
+            "url": "api/um/Config/GetRelationMappingList",
+            "method": "POST",
+            "payload": {
+                "ApiKey": "",
+                "OrgId": 0,
+                "ApiParams": {
+                    "RefType": "MaritalStatus",
+                    "RelationId": "",
+                    "SalutationId": "",
+                    "GenderId": "",
+                    "MaritalStatusId": None,
+                },
+                "ResponseId": 0,
+                "Path": "",
+                "Module": "",
+                "UserId": 0,
+                "UserDetails": "",
+                "UserSessionModel": "",
+                "Language": "",
+                "FormAction": 0,
+            },
+        },
+    ),
+    _entry(
         "ref.relation_api",
         KbKind.api_endpoint,
         "Relation with beneficiary",
@@ -638,7 +670,10 @@ member and relation fields). No leaves the form unchanged.
 
 CORE_PACK: list[KbCreateInput] = POLICIES + APIS + TEMPLATES + FOLLOW_UPS
 
+MARITAL_STATUS_API_KEY = "ref.marital_status_api"
+
 #: Entries the applying-for-yourself follow-up needs live in Assist.
+
 FOLLOWUP_TEST_KEYS: list[str] = [
     "std.applying_for_yourself",
     "std.apply_for_beneficiary",
@@ -676,22 +711,31 @@ async def install(dry_run: bool = False) -> dict[str, list[str]]:
     return result
 
 
-async def upsert_and_publish_followup() -> dict[str, list[str]]:
-    """Create/update the test follow-up pack and publish it to the live release."""
+async def upsert_and_publish_keys(
+    keys: list[str],
+    *,
+    note: str,
+) -> dict[str, list[str]]:
+    """Create/update pack entries and publish pending versions of those keys."""
     from app.db import mongo
     from app.kb import repository as repo
     from app.kb import service
     from app.kb.schemas import KbPublishInput, KbUpdateInput
 
     by_key = {e.key: e for e in CORE_PACK}
-    result: dict[str, list[str]] = {"created": [], "updated": [], "unchanged": [], "published": []}
+    result: dict[str, list[str]] = {
+        "created": [],
+        "updated": [],
+        "unchanged": [],
+        "published": [],
+    }
 
     await mongo.connect()
     try:
         db = mongo.get_db()
         await repo.ensure_indexes(db)
         pending: list[str] = []
-        for key in FOLLOWUP_TEST_KEYS:
+        for key in keys:
             spec = by_key[key]
             existing = await repo.get_entry(db, key)
             if not existing:
@@ -723,7 +767,7 @@ async def upsert_and_publish_followup() -> dict[str, list[str]]:
             release = await service.publish(
                 db,
                 KbPublishInput(
-                    note="Publish applying-for-yourself follow-up and field templates for Assist testing.",
+                    note=note,
                     keys=pending,
                 ),
                 actor="core-pack",
@@ -741,7 +785,26 @@ def main() -> None:
     import sys
 
     if "--publish-followup" in sys.argv:
-        out = asyncio.run(upsert_and_publish_followup())
+        out = asyncio.run(
+            upsert_and_publish_keys(
+                FOLLOWUP_TEST_KEYS,
+                note=(
+                    "Publish applying-for-yourself follow-up and field "
+                    "templates for Assist testing."
+                ),
+            )
+        )
+        for label, items in out.items():
+            print(f"{label} ({len(items)}):", *items, sep="\n  " if items else " ")
+        return
+
+    if "--publish-marital-status" in sys.argv:
+        out = asyncio.run(
+            upsert_and_publish_keys(
+                [MARITAL_STATUS_API_KEY],
+                note="Publish marital status dropdown API (GetRelationMappingList).",
+            )
+        )
         for label, items in out.items():
             print(f"{label} ({len(items)}):", *items, sep="\n  " if items else " ")
         return

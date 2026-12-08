@@ -78,13 +78,27 @@ _NEIGHBORHOOD_MAX = 25
 #: field — otherwise the LLM only sees that field and skips the other actions.
 _ACTION_VERB_RE = re.compile(
     r"\b(remove|delete|add|create|insert|replace|build|generate|make|set|"
-    r"update|change|hide|show|move|rename|require|enable|disable|edit)\b",
+    r"update|change|hide|show|move|place|reorder|rename|require|enable|"
+    r"disable|edit)\b",
+    re.IGNORECASE,
+)
+_PLACEMENT_RE = re.compile(
+    r"\b(place|placed|placing|reorder|reordered|reposition)\b"
+    r"|"
+    r"\b(move|moved|moving)\b[\s\S]{0,80}\b(after|before|below|above|under)\b"
+    r"|"
+    r"\b(after|before)\b[\s\S]{0,40}\b(the\s+)?([a-z][a-z0-9_]*\s+)?field\b",
     re.IGNORECASE,
 )
 _CONNECTOR_RE = re.compile(
     r"\b(?:then|after that|also|additionally|and then)\b",
     re.IGNORECASE,
 )
+
+
+def _looks_like_placement(prompt: str) -> bool:
+    """True when the admin asked to move a field after/before another."""
+    return bool(_PLACEMENT_RE.search(prompt or ""))
 
 
 def _looks_like_multi_intent(prompt: str) -> bool:
@@ -109,6 +123,12 @@ def select_context(form: dict[str, Any], prompt: str) -> ContextSelection:
         return _full_form(
             form,
             reason="multi-intent instruction; sending full compact form",
+        )
+
+    if _looks_like_placement(prompt):
+        return _full_form(
+            form,
+            reason="placement/reorder needs surrounding fields for after/before ids",
         )
 
     resolution = resolve_target(index, prompt)

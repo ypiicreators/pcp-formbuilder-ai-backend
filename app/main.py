@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.kb_routes import router as kb_router
+from app.api.report_routes import router as report_router
 from app.api.routes import router
 from app.config import get_settings
 from app.core.doc_trace import install_trace_filter
@@ -82,6 +83,7 @@ app.add_middleware(ApiPrefixCompatMiddleware)
 
 # All routes are served under /api (e.g. /api/form-ai/generate, /api/health).
 app.include_router(router, prefix="/api")
+app.include_router(report_router, prefix="/api")
 app.include_router(kb_router, prefix="/api/kb")
 app.include_router(graph_agent_router, prefix="/api")
 

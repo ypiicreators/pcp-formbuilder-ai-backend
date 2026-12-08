@@ -29,6 +29,7 @@ Async because providers do network I/O.
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field as dc_field
 from enum import Enum
 from typing import Any
@@ -46,15 +47,18 @@ from app.core.change_set import (
 )
 from app.core.context_selector import (
     ContextLevel,
+    _looks_like_placement,
     select_context,
     select_context_for_ids,
 )
 from app.core.form_index import build_index
 from app.core.target_resolver import (
     MIN_SCORE,
+    Outcome,
     _content_tokens,
     _exact_id_hits,
     _score_field_parts,
+    resolve_target,
 )
 from app.kb.binder import _walk_fields, bind_kb_to_form
 from app.kb.loader import fetch_live_kb
@@ -224,10 +228,16 @@ def _new_field_ids(ops: list[Op]) -> set[str]:
     return ids
 
 
-def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]:
+def _ops_for_targets(
+    ops: list[Op],
+    keep_field_ids: set[str] | None,
+    *,
+    allow_moves: bool = False,
+) -> list[Op]:
     """Drop ops that touch existing fields outside `keep_field_ids`.
 
-    None = do not restrict. Empty set = existing fields cannot change (add* only).
+    None = do not restrict. Empty set = existing fields cannot change (add* only),
+    except moveField/moveColumn when `allow_moves` (placement prompts).
     """
     if keep_field_ids is None:
         return ops
@@ -240,6 +250,10 @@ def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]
             if op.table_id in keep_field_ids or op.field_id in keep_field_ids:
                 kept.append(op)
             continue
+        if op.type in (OpType.MOVE_FIELD, OpType.MOVE_COLUMN):
+            if _move_op_allowed(op, keep_field_ids, allow_moves=allow_moves):
+                kept.append(op)
+            continue
         if op.field_id:
             if op.field_id in keep_field_ids:
                 kept.append(op)
@@ -247,6 +261,22 @@ def _ops_for_targets(ops: list[Op], keep_field_ids: set[str] | None) -> list[Op]
         if op.table_id and op.table_id in keep_field_ids:
             kept.append(op)
     return kept
+
+
+def _move_op_allowed(
+    op: Op, keep_field_ids: set[str], *, allow_moves: bool
+) -> bool:
+    """Keep a reorder of a scoped field; placement also keeps moves by anchor."""
+    if op.field_id and op.field_id in keep_field_ids:
+        return True
+    if op.table_id and op.table_id in keep_field_ids:
+        return True
+    if not allow_moves:
+        return False
+    anchors = {i for i in (op.after_field_id, op.before_field_id) if i}
+    if anchors & keep_field_ids:
+        return True
+    return bool(op.field_id)
 
 
 _TYPE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -334,6 +364,19 @@ def _best_matching_op_ids(
     return {ordered[0]} if ordered else winners
 
 
+def _move_anchor_ids(ops: list[Op], keep: set[str]) -> set[str]:
+    """Include the moved field and its after/before anchors when either is in keep."""
+    extra: set[str] = set()
+    for op in ops:
+        if op.type not in (OpType.MOVE_FIELD, OpType.MOVE_COLUMN):
+            continue
+        anchors = {i for i in (op.after_field_id, op.before_field_id) if i}
+        if op.field_id and (op.field_id in keep or (anchors & keep) or not keep):
+            extra.add(op.field_id)
+            extra.update(anchors)
+    return extra
+
+
 def _keep_field_ids_for_edit(
     form: dict[str, Any],
     instruction: str,
@@ -372,6 +415,169 @@ def _restore_other_fields(
         field.update(copy.deepcopy(prev))
 
 
+#: Bind-API intent, not "api trigger" config edits.
+_BIND_API_INTENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:bind|attach|add|use|apply|connect)\b[\s\S]{0,48}\b(?:api|datasource)s?\b"
+    r"|"
+    r"\b(?:api|datasource)s?\b[\s\S]{0,48}\b(?:in|on|to|for|onto)\b"
+    r"|"
+    r"\b(?:options|dropdown)\b[\s\S]{0,24}\b(?:from|via|using)\b[\s\S]{0,24}\bapi\b"
+    r"|"
+    r"\bdatasource\b"
+    r")",
+    re.IGNORECASE,
+)
+_API_TRIGGER_RE = re.compile(r"\bapi[_\s-]?trigger\b", re.IGNORECASE)
+_BIND_API_NOISE_RE = re.compile(
+    r"\b("
+    r"api|apis|datasource|datasources|kb|already|existing|published|"
+    r"json|form|endpoint|endpoints|bind|binding|attach|attached|"
+    r"kindly|please|using|from|via|onto|into|dropdown"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _instruction_asks_to_bind_api(instruction: str) -> bool:
+    """True when the admin asked to attach a KB/API datasource to a field."""
+    text = instruction or ""
+    if _API_TRIGGER_RE.search(text):
+        return False
+    return bool(_BIND_API_INTENT_RE.search(text))
+
+
+def _strip_bind_api_noise(instruction: str) -> str:
+    text = _BIND_API_INTENT_RE.sub(" ", instruction or "")
+    return _BIND_API_NOISE_RE.sub(" ", text)
+
+
+_SECTION_ORDINAL = {
+    "first": 0,
+    "1": 0,
+    "one": 0,
+    "second": 1,
+    "2": 1,
+    "two": 1,
+    "third": 2,
+    "3": 2,
+    "three": 2,
+}
+_SECTION_HINT_RE = re.compile(
+    r"\bsection\s+(first|second|third|one|two|three|\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _section_slice_for_prompt(
+    form: dict[str, Any], instruction: str
+) -> dict[str, Any]:
+    """If the prompt names 'section one/1', return a form with only that section."""
+    match = _SECTION_HINT_RE.search(instruction or "")
+    if not match:
+        return form
+    sections = [s for s in (form.get("sections") or []) if isinstance(s, dict)]
+    token = match.group(1).lower()
+    idx = _SECTION_ORDINAL.get(token)
+    if idx is None:
+        try:
+            idx = int(token) - 1
+        except ValueError:
+            return form
+    if idx < 0 or idx >= len(sections):
+        return form
+    return {"sections": [sections[idx]]}
+
+
+def _ids_from_resolution(resolution) -> set[str]:
+    if resolution.outcome is Outcome.UNIQUE and resolution.target:
+        return {resolution.target.id}
+    if resolution.outcome is Outcome.ALL:
+        return {c.entry.id for c in resolution.candidates}
+    return set()
+
+
+_BIND_TERM_NOISE = frozenset(
+    {
+        "section",
+        "sections",
+        "there",
+        "here",
+        "first",
+        "second",
+        "third",
+        "one",
+        "two",
+        "three",
+    }
+)
+
+
+def _unique_overlap_field_ids(index, instruction: str) -> set[str]:
+    terms = _content_tokens(instruction) - _BIND_TERM_NOISE
+    if not terms:
+        return set()
+    scored: list[tuple[int, str]] = []
+    for entry in index.fields.values():
+        parts = _score_field_parts(entry, terms)
+        if parts.covered_count:
+            scored.append((parts.covered_count, entry.id))
+    if not scored:
+        return set()
+    top = max(c for c, _ in scored)
+    winners = {fid for c, fid in scored if c == top}
+    return winners if len(winners) == 1 else set()
+
+
+def _glued_field_ids(index, instruction: str) -> set[str]:
+    blob = re.sub(r"[^a-z0-9]", "", (instruction or "").lower())
+    blob = blob.replace("martial", "marital").replace("staus", "status")
+    hits: set[str] = set()
+    for entry in index.fields.values():
+        glued_id = re.sub(r"[^a-z0-9]", "", entry.id.lower())
+        if len(glued_id) >= 6 and glued_id in blob:
+            hits.add(entry.id)
+            continue
+        label = entry.node.get("label") or {}
+        en = label.get("en") if isinstance(label, dict) else str(label or "")
+        glued_label = re.sub(r"[^a-z0-9]", "", (en or "").lower())
+        glued_label = glued_label.replace("martial", "marital")
+        if len(glued_label) >= 6 and glued_label in blob:
+            hits.add(entry.id)
+    return hits if len(hits) == 1 else set()
+
+
+def _existing_ids_for_kb_api_bind(
+    form: dict[str, Any],
+    instruction: str,
+    target_field_ids: list[str] | None,
+) -> set[str]:
+    """Existing field ids that may receive a KB api_endpoint this edit.
+
+    Empty unless the prompt is a bind-API request and the field is identified
+    (chip, verbatim id, or unique label). Ambiguous labels bind nothing.
+    """
+    if not _instruction_asks_to_bind_api(instruction):
+        return set()
+    if target_field_ids:
+        return {t for t in target_field_ids if t}
+    scoped = _section_slice_for_prompt(form, instruction)
+    index = build_index(scoped)
+    named = _exact_id_hits(index, instruction)
+    if named:
+        return {e.id for e in named}
+    cleaned = _strip_bind_api_noise(instruction)
+    for candidate in (
+        _ids_from_resolution(resolve_target(index, cleaned)),
+        _unique_overlap_field_ids(index, cleaned),
+        _glued_field_ids(index, instruction),
+        _ids_from_resolution(resolve_target(index, instruction)),
+    ):
+        if candidate:
+            return candidate
+    return set()
+
+
 def _parse_apply_validate(
     form: dict[str, Any],
     raw: str,
@@ -385,11 +591,42 @@ def _parse_apply_validate(
     Turn raw LLM text into an applied+validated form, or a list of errors the
     repair prompt can act on. Pure/deterministic.
 
-    KB templates/APIs bind only onto fields this change-set *created*, never
-    the rest of an imported form (property-only edits skip bind entirely).
+    KB templates/APIs bind onto fields this change-set *created*. Existing
+    imported fields get an API bind only when the instruction asks to attach
+    an API and names that field (chip, id, or unique label).
     """
+    existing_api_ids = _existing_ids_for_kb_api_bind(
+        form, user_text, target_field_ids
+    )
     parsed = parse_change_set(raw)
     if not parsed.ok:
+        empty_cs = parsed.errors and all(
+            "change-set is empty" in e for e in parsed.errors
+        )
+        if empty_cs and kb_snapshot and existing_api_ids:
+            bound = copy.deepcopy(form)
+            apis = [e for e in kb_snapshot if e.get("kind") == "api_endpoint"]
+            bound, kb_warnings = bind_kb_to_form(
+                bound, apis, user_text, only_field_ids=existing_api_ids
+            )
+            result = validate_form(bound)
+            if not result.ok:
+                preexisting = {
+                    (e.code, e.field_id, e.path) for e in validate_form(form).errors
+                }
+                blocking = [
+                    e
+                    for e in result.errors
+                    if (e.code, e.field_id, e.path) not in preexisting
+                ]
+                if blocking:
+                    return _StepOutcome(ok=False, errors=[str(e) for e in blocking])
+                kb_warnings.extend(str(e) for e in result.errors)
+            return _StepOutcome(
+                ok=True,
+                updated=bound,
+                warnings=kb_warnings + result.warning_messages(),
+            )
         return _StepOutcome(ok=False, errors=[f"change-set: {e}" for e in parsed.errors])
 
     keep = set(keep_field_ids or ())
@@ -398,8 +635,11 @@ def _parse_apply_validate(
     keep.update(_unique_type_field_ids(form, user_text))
     keep.update(_prompt_named_field_ids(form, user_text))
     keep.update(_best_matching_op_ids(form, user_text, parsed.ops))
+    place = _looks_like_placement(user_text)
+    if place:
+        keep.update(_move_anchor_ids(parsed.ops, keep))
     restrict: set[str] | None = keep
-    ops = _ops_for_targets(parsed.ops, restrict)
+    ops = _ops_for_targets(parsed.ops, restrict, allow_moves=place)
     applied: ApplyResult = apply_change_set(form, ops)
     if not applied.ok:
         return _StepOutcome(ok=False, errors=[f"apply: {e}" for e in applied.errors])
@@ -413,6 +653,13 @@ def _parse_apply_validate(
         bound, kb_warnings = bind_kb_to_form(
             bound, kb_snapshot, user_text, only_field_ids=new_ids
         )
+    existing_api_ids = existing_api_ids - new_ids
+    if kb_snapshot and existing_api_ids:
+        apis = [e for e in kb_snapshot if e.get("kind") == "api_endpoint"]
+        bound, api_warnings = bind_kb_to_form(
+            bound, apis, user_text, only_field_ids=existing_api_ids
+        )
+        kb_warnings.extend(api_warnings)
 
     result = validate_form(bound)
     if not result.ok:

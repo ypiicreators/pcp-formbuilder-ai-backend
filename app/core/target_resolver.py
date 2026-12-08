@@ -58,6 +58,8 @@ _TOKEN_ALIASES = {
     "feild": "field",
     "feilds": "fields",
     "kyc": "ekyc",
+    "martial": "marital",
+    "staus": "status",
 }
 
 

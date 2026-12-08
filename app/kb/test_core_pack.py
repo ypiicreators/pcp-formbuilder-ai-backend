@@ -75,3 +75,34 @@ def test_geo_cascade_resolves_parent_ids_and_prefers_same_prefix():
         assert "{district}" not in str(x["datasource"])
         assert "{tehsil}" not in str(x["datasource"])
         assert "{municipality}" not in str(x["datasource"])
+
+
+def test_marital_status_api_binds_only_marital_field():
+    form = {
+        "sections": [
+            {
+                "id": "s",
+                "title": {"en": "Applicant"},
+                "fields": [
+                    _sel("district", "District"),
+                    {
+                        "id": "marital_status",
+                        "type": "select",
+                        "label": {"en": "Marital Status"},
+                        "options": [{"value": 1, "label": {"en": "Single"}}],
+                    },
+                ],
+            }
+        ]
+    }
+    bound, warnings = bind_kb_to_form(
+        form, _as_live(APIS), "add API in marital status field"
+    )
+    fields = {x["id"]: x for x in bound["sections"][0]["fields"]}
+    marital = fields["marital_status"]
+    assert marital.get("kbKey") == "ref.marital_status_api"
+    assert marital["datasource"]["url"] == "api/um/Config/GetRelationMappingList"
+    assert marital["datasource"]["payload"]["ApiParams"]["RefType"] == "MaritalStatus"
+    assert "options" not in marital
+    assert fields["district"].get("datasource") is None
+    assert any("ref.marital_status_api" in w for w in warnings)
