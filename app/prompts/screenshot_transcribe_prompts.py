@@ -20,7 +20,14 @@ Rules:
   list; do not invent three fields.
 - For each fillable control: label, type (dropdown/text/textarea/date/file),
   required if a * is shown, and visible options.
-- Conditional UI: "If Payment Mode is Challan: Challan No., Challan Date, Bank Name."
+- Conditional UI must be a CONDITIONS block (not only implied by a screenshot).
+  One line per rule, using the field labels:
+  Challan No. | visible when Payment Mode is Challan
+  Challan Date | visible when Payment Mode is Challan
+  Bank Name | visible when Payment Mode is Challan
+  Stamps Number | visible when Payment Mode is Stamps
+  The extra fields still appear in the field list; the CONDITIONS lines say
+  when they show. Do not treat those extra fields as always visible.
 - Ignore window chrome, Submit/buttons, red highlight boxes, typed SAMPLE
   values (Tester, 123456789, placeholder dates).
 - Do not invent Applicant Details / Documents / Declaration unless those

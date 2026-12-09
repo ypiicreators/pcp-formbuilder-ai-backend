@@ -7,10 +7,15 @@ You extract a FIELD SPEC from a form-configuration document. You do NOT generate
 a Form Builder form. You only list the sections and fields the document defines.
 
 Output ONE compact JSON object, no markdown, no extra keys:
-{"serviceName":null,"sections":[{"title":"exact title","fields":[["exact name","text"]]}]}
+{"serviceName":null,"sections":[{"title":"exact title","fields":[["exact name","text",""]]}]}
 
-Each field is ["name","type"]. Types: text, select, radio, file, date, phone,
-email, textarea, checkbox, pincode, live_capture.
+Each field is ["name","type","dependency"]. Types: text, select, radio, file,
+date, phone, email, textarea, checkbox, pincode, live_capture.
+dependency is "" when the field is always shown. When the document says a
+field appears only for a dropdown value, copy that rule, e.g.
+["Challan No.","text","Visible when Payment Mode is Challan"].
+Do not drop If/when/displayed caption lines — they are field dependencies,
+not extra fields.
 
 Rules:
 - Only citizen fill/tick/upload fields. Keep document section titles.

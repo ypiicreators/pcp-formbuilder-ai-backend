@@ -625,9 +625,11 @@ def _parse_spec_traced(text: str | None):
         return None
     with stage(logger, "parse_spec", text_chars=len(text)) as st:
         parsed = parse_field_spec_document(text)
+        from app.core.caption_conditions import apply_caption_conditions
         from app.core.doc_chrome import ensure_live_capture_photos
 
         parsed = ensure_live_capture_photos(parsed, text)
+        parsed = apply_caption_conditions(parsed, text)
         if parsed:
             st["sections"] = len(parsed.sections)
             st["fields"] = sum(len(sec.fields) for sec in parsed.sections)

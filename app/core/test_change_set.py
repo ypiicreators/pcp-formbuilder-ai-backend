@@ -163,6 +163,54 @@ def test_auto_fill_mapping_appends_conditional_lock_ids():
     )
 
 
+def test_explicit_lock_patch_keeps_existing_ids():
+    form = {
+        "sections": [
+            {
+                "id": "s1",
+                "title": {"en": "S"},
+                "fields": [
+                    {
+                        "id": "fetch",
+                        "type": "api_trigger",
+                        "api_config": {
+                            "endpoint": "api/x",
+                            "auto_fill_mapping": {
+                                "CustomObject.formvalues.aadhaar_number": "aadhaar_number",
+                            },
+                            "lock_filled_fields_conditional": (
+                                "aadhaar_number,previous_license_validity"
+                            ),
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    parsed = parse_change_set([
+        {
+            "op": "setProp",
+            "fieldId": "fetch",
+            "property": "api_config",
+            "value": {
+                "auto_fill_mapping": {
+                    "CustomObject.formvalues.company_name": "company_name",
+                },
+                "lock_filled_fields_conditional": "company_name,company_pan",
+            },
+        }
+    ])
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    lock = applied.form["sections"][0]["fields"][0]["api_config"][
+        "lock_filled_fields_conditional"
+    ]
+    assert lock == (
+        "aadhaar_number,previous_license_validity,company_name,company_pan"
+    )
+
+
 def test_unknown_update_column_has_hint():
     parsed = parse_change_set([
         {"op": "addColumn", "value": {"id": "x", "type": "text"}},

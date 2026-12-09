@@ -31,7 +31,11 @@ RULES:
 - Do not invent static options for geo dropdowns (state/district/tehsil).
 - visibleWhen values MUST be arrays of option values; keys MUST be ids from
   ALL_FIELD_IDS.
-- Map dependency notes onto those ids.
+- Map dependency notes onto those ids. If NEED_ENRICH / DEPENDENCY MANIFEST
+  says "Visible when Payment Mode is Challan", that field MUST get
+  visibleWhen (it is not always shown). Use the controlling field's id and
+  the matching option value. A field may list several values (Challan or
+  Bank Draft).
 - Allowed field types include: {types}
 - If PUBLISHED KNOWLEDGE BASE is present, use its datasource + kbKey instead of
   static options for fields it covers.

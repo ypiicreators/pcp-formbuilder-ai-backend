@@ -680,8 +680,14 @@ def spec_from_object(obj: Any) -> ParsedFieldSpec | None:
                 if not name:
                     continue
                 ftype = str(row[1]).strip() if len(row) > 1 and row[1] else "text"
+                dep = str(row[2]).strip() if len(row) > 2 and row[2] else ""
                 fields.append(
-                    SpecField(name=name, field_type=ftype, raw_line=name)
+                    SpecField(
+                        name=name,
+                        field_type=ftype,
+                        dependency=dep,
+                        raw_line=name,
+                    )
                 )
                 continue
             if not isinstance(row, dict):

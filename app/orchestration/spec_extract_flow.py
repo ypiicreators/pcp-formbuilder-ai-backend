@@ -13,6 +13,7 @@ import time
 
 from app.config import get_settings
 from app.core.change_set import _loads_tolerant
+from app.core.caption_conditions import apply_caption_conditions
 from app.core.doc_chrome import ensure_live_capture_photos
 from app.core.doc_content_gate import document_is_not_a_form, spec_looks_like_junk
 from app.core.doc_spec_parser import ParsedFieldSpec, spec_from_object
@@ -133,6 +134,7 @@ async def extract_spec_from_document(
                 continue
             parsed = spec_from_object(obj)
             parsed = ensure_live_capture_photos(parsed, extracted_text)
+            parsed = apply_caption_conditions(parsed, extracted_text)
             if parsed is not None and spec_looks_like_junk(parsed):
                 logger.warning("spec_extract: rejected junk field names")
                 parsed = None

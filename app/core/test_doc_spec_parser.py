@@ -218,6 +218,23 @@ def test_spec_from_object_accepts_compact_tuples():
     assert parsed.sections[0].fields[1].field_type == "date"
 
 
+def test_spec_from_object_tuple_keeps_dependency():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "Pay",
+                    "fields": [
+                        ["Challan No.", "text", "Visible when Payment Mode is Challan"]
+                    ],
+                }
+            ]
+        }
+    )
+    assert parsed is not None
+    assert "Challan" in parsed.sections[0].fields[0].dependency
+
+
 def test_spec_from_object_drops_chrome_fields():
     parsed = spec_from_object(
         {

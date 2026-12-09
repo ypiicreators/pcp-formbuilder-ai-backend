@@ -933,25 +933,36 @@ def _auto_fill_target_ids(mapping: dict[str, Any]) -> list[str]:
     return ids
 
 
+def _csv_id_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, list):
+        return [str(part).strip() for part in value if str(part).strip()]
+    return []
+
+
+def _union_csv_ids(existing: Any, extra: Any) -> str:
+    current = _csv_id_list(existing)
+    seen = set(current)
+    for fid in _csv_id_list(extra):
+        if fid not in seen:
+            current.append(fid)
+            seen.add(fid)
+    return ",".join(current)
+
+
 def _append_conditional_lock_ids(merged: dict[str, Any], extra_ids: list[str]) -> None:
     """Keep lock_filled_fields_conditional in sync when mapping gains targets."""
     existing = merged.get("lock_filled_fields_conditional")
     if not extra_ids or not isinstance(existing, str) or not existing.strip():
         return
-    current = [part.strip() for part in existing.split(",") if part.strip()]
-    seen = set(current)
-    for fid in extra_ids:
-        if fid not in seen:
-            current.append(fid)
-            seen.add(fid)
-    merged["lock_filled_fields_conditional"] = ",".join(current)
+    merged["lock_filled_fields_conditional"] = _union_csv_ids(existing, extra_ids)
 
 
 def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     """Deep-merge partial api_config patches without dropping endpoint/mapping."""
     merged = copy.deepcopy(existing)
     mapping_patch: dict[str, Any] | None = None
-    lock_explicit = "lock_filled_fields_conditional" in patch
     for key, val in patch.items():
         if key == "lock_filled_fields" and val is False:
             merged.pop("lock_filled_fields", None)
@@ -960,7 +971,8 @@ def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[s
             if val is None or val is False:
                 merged.pop("lock_filled_fields_conditional", None)
             else:
-                merged[key] = val
+                # Model often re-emits only the NEW lock ids; union so old ids stay.
+                merged[key] = _union_csv_ids(merged.get(key), val)
             continue
         if (
             key == "auto_fill_mapping"
@@ -973,7 +985,7 @@ def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[s
             if key == "auto_fill_mapping" and isinstance(val, dict):
                 mapping_patch = val
             merged[key] = copy.deepcopy(val)
-    if mapping_patch is not None and not lock_explicit:
+    if mapping_patch is not None:
         _append_conditional_lock_ids(merged, _auto_fill_target_ids(mapping_patch))
     return merged
 

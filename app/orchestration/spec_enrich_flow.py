@@ -421,6 +421,15 @@ def _enrich_prompt_parts(
 ) -> tuple[list[str], str, str]:
     need_ids = fields_needing_enrich(skeleton, manifest)
     need_fields = compact_fields_for_prompt(skeleton, need_ids)
+    dep_by_id = {
+        str(row.get("fieldId") or ""): str(row.get("dependency") or "").strip()
+        for row in manifest
+        if str(row.get("fieldId") or "").strip()
+    }
+    for row in need_fields:
+        dep = dep_by_id.get(str(row.get("id") or ""))
+        if dep:
+            row["dependency"] = dep
     ids = all_field_ids(skeleton)
     kb_block = ""
     if kb:

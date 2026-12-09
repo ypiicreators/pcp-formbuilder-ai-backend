@@ -38,6 +38,18 @@ def _form():
     }
 
 
+def test_text_with_dependency_is_enriched():
+    form = _form()
+    form["sections"][0]["fields"].append(
+        {"id": "challan_no", "type": "text", "label": {"en": "Challan No."}}
+    )
+    need = fields_needing_enrich(
+        form,
+        [{"fieldId": "challan_no", "dependency": "Visible when Payment Mode is Challan"}],
+    )
+    assert "challan_no" in need
+
+
 def test_skips_text_and_bound_geo():
     need = fields_needing_enrich(
         _form(),
