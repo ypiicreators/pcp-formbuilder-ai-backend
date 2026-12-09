@@ -67,3 +67,25 @@ def get_fast_provider() -> LLMProvider:
     ):
         return build_provider(model_override=fast_model)
     return get_provider()
+
+
+@lru_cache
+def get_vision_provider() -> LLMProvider | None:
+    """
+    Haiku (or ANTHROPIC_VISION_MODEL) for screenshot transcription.
+
+    Independent of LLM_PROVIDER so form generation can stay on Sonnet/Azure
+    while screenshots still go to Anthropic vision. None if unset or no key.
+    """
+    settings = get_settings()
+    model = (settings.anthropic_vision_model or "").strip()
+    if not model or not settings.anthropic_api_key:
+        return None
+    return AnthropicProvider(
+        api_key=settings.anthropic_api_key,
+        model=model,
+        api_version=settings.anthropic_api_version,
+        base_url=settings.anthropic_base_url,
+        max_tokens=settings.doc_screenshot_transcribe_max_tokens,
+        timeout_seconds=settings.anthropic_vision_timeout_seconds,
+    )

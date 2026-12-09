@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     anthropic_api_version: str = "2023-06-01"
     anthropic_base_url: str = "https://api.anthropic.com"
     anthropic_max_tokens: int = 8000
+    # Cheap vision model that transcribes screenshots inside a .docx. Empty disables
+    # screenshot reading (captions/tables only). Sonnet never sees the images.
+    anthropic_vision_model: str = "claude-haiku-4-5"
+    anthropic_vision_timeout_seconds: float = 180.0
 
     # --- Performance & token optimization -----------------------------------
     # Strict zero-LLM fast path for unambiguous single-field trivial edits
@@ -87,6 +91,10 @@ class Settings(BaseSettings):
     # the first call is truncated.
     doc_spec_extract_max_tokens: int = 12000
     doc_spec_extract_retry_max_tokens: int = 16000
+    # Haiku screenshot transcript (option lists). Batches stay within Claude's
+    # per-request image cap.
+    doc_screenshot_transcribe_max_tokens: int = 8000
+    doc_screenshot_batch_size: int = 20
 
     # Streamed enrich keeps bytes flowing, so the provider's per-read timeout cannot
     # fire on a long output. A failed streamed attempt goes straight to the section

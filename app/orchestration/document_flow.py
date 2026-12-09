@@ -15,6 +15,9 @@ Supports two major workflows:
        runs the change-set edit pipeline directly against the reference JSON (preserving
        all datasources, locales, validators, and dependencies) with automatic fallback
        to full compact Reference-Adapt generation for broad redesigns.
+
+  DOCX path: text + tables are extracted server-side. Embedded screenshots are
+  transcribed first by the cheap vision model (Haiku); Sonnet only sees that text.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from app.core.document_convert import (
     is_docx,
     is_pdf,
 )
+from app.core.docx_images import extract_docx_images
 from app.core.form_autofix import ensure_form_l1_defaults
 from app.core.form_merge import merge_generated_sections
 from app.kb.binder import bind_kb_to_form
@@ -138,12 +142,15 @@ class _Prepared:
       - `reference_form`  : a parsed Form Builder JSON object (`.json` upload)
       - `attachment`      : a native file to attach (PDF/image/text)
       - `extracted_text`  : text pulled from a DOCX or text-layer PDF
+    `screenshots` holds raster images from a Word file until Haiku transcribes
+    them; they must be cleared before Sonnet spec extract.
     `error` is set instead when the upload can't be used.
     """
 
     attachment: Attachment | None = None
     extracted_text: str | None = None
     reference_form: dict[str, Any] | None = None
+    screenshots: list[Attachment] = dc_field(default_factory=list)
     warnings: list[str] = dc_field(default_factory=list)
     error: str | None = None
 
@@ -188,6 +195,11 @@ async def run_document_flow(
             max_repair_attempts=max_repair_attempts,
             prep_warnings=prepared.warnings,
         )
+
+    prepared = await _hydrate_screenshots(prepared)
+    if prepared.error:
+        logger.error("document_flow: screenshot hydrate failed: %s", prepared.error)
+        return GenerateResult(status=GenerateStatus.FAILED, errors=[prepared.error])
 
     not_form = document_is_not_a_form(prepared.extracted_text)
     if not_form:
@@ -297,6 +309,14 @@ async def run_document_flow_stream(
             yield ("error", result.errors)
         else:
             yield ("done", result.form or {})
+        return
+
+    if prepared.screenshots:
+        yield progress_event("read", "Reading screenshots in the Word file…")
+    prepared = await _hydrate_screenshots(prepared)
+    if prepared.error:
+        logger.error("document_flow(stream): screenshot hydrate failed: %s", prepared.error)
+        yield ("error", [prepared.error])
         return
 
     not_form = document_is_not_a_form(prepared.extracted_text)
@@ -504,6 +524,46 @@ async def _run_reference_form_flow(
 # --- Internal tracing / spec helpers ----------------------------------------
 
 
+async def _hydrate_screenshots(prepared: _Prepared) -> _Prepared:
+    """Haiku-transcribe Word screenshots; Sonnet never receives the images."""
+    shots = list(prepared.screenshots or [])
+    if not shots:
+        return prepared
+
+    from app.orchestration.screenshot_transcribe_flow import (
+        SCREENSHOTS_NEED_VISION_MESSAGE,
+        merge_captions_and_transcript,
+        transcribe_screenshots,
+    )
+    from app.providers.factory import get_vision_provider
+
+    captions = (prepared.extracted_text or "").strip()
+    has_spec = bool(captions) and parse_field_spec_document(captions) is not None
+    if has_spec:
+        prepared.warnings.append(
+            f"Ignored {len(shots)} screenshot(s); the Word file already has a field table."
+        )
+        prepared.screenshots = []
+        return prepared
+
+    vision = get_vision_provider()
+    if vision is None:
+        prepared.error = SCREENSHOTS_NEED_VISION_MESSAGE
+        prepared.screenshots = []
+        return prepared
+
+    transcript, err = await transcribe_screenshots(shots, captions, vision)
+    prepared.screenshots = []
+    if err:
+        prepared.error = err
+        return prepared
+    prepared.extracted_text = merge_captions_and_transcript(captions, transcript or "")
+    prepared.warnings.append(
+        f"Read {len(shots)} screenshot(s) with the vision model, then built the form from that text."
+    )
+    return prepared
+
+
 def _prepare_traced(
     file_bytes: bytes, filename: str, content_type: str | None
 ) -> _Prepared:
@@ -519,6 +579,7 @@ def _prepare_traced(
             else "attachment"
         )
         st["text_chars"] = len(prepared.extracted_text or "")
+        st["screenshots"] = len(prepared.screenshots)
         if prepared.error:
             st["error"] = prepared.error
         return prepared
@@ -781,14 +842,28 @@ def prepare_document_upload(
             )
 
     # DOCX: extract text server-side and take the text-fallback path.
+    # Screenshots (if any) are transcribed by Haiku before Sonnet sees the text.
     if is_docx(filename, content_type):
+        screenshots = extract_docx_images(file_bytes)
+        text = ""
         try:
             text = extract_docx_text(file_bytes)
         except DocumentConversionError as exc:
-            return _Prepared(error=str(exc))
+            if not screenshots:
+                return _Prepared(error=str(exc))
+            logger.info(
+                "document_flow: Word file has no text layer; %d screenshot(s) will be read",
+                len(screenshots),
+            )
+        warnings = ["Read the Word document by extracting its text and tables."]
+        if screenshots:
+            warnings.append(
+                f"Found {len(screenshots)} screenshot(s) in the Word file."
+            )
         return _Prepared(
-            extracted_text=text,
-            warnings=["Read the Word document by extracting its text and tables."],
+            extracted_text=text or None,
+            screenshots=screenshots,
+            warnings=warnings,
         )
 
     # PDF with a text layer: extract text so pipe-table specs use the fast path.

@@ -41,6 +41,7 @@ from app.core.target_resolver import (
     Outcome,
     Resolution,
     candidate_options,
+    looks_like_structural_add,
     resolve_target,
 )
 
@@ -129,6 +130,12 @@ def select_context(form: dict[str, Any], prompt: str) -> ContextSelection:
         return _full_form(
             form,
             reason="placement/reorder needs surrounding fields for after/before ids",
+        )
+
+    if looks_like_structural_add(prompt):
+        return _full_form(
+            form,
+            reason="add/insert fields or pasted field JSON; sending full compact form",
         )
 
     resolution = resolve_target(index, prompt)

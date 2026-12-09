@@ -200,8 +200,21 @@ _FIELD_SCOPED_EDIT_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "add a field", "add these fields in section one", "insert into the first section"
 _ADD_OR_SECTION_INTENT_RE = re.compile(
-    r"\b(add|create|insert|new)\s+(?:a\s+|an\s+|one\s+|the\s+)?(?:section|sub[- ]?section|field|column|table)\b",
+    r"\b(add|create|insert|new)\b[\s\S]{0,120}\b"
+    r"(?:a\s+|an\s+|one\s+|the\s+|these\s+|those\s+|below\s+)?"
+    r"(?:section|sub[- ]?section|fields?|columns?|tables?)\b"
+    r"|"
+    r"\b(?:section|sub[- ]?section|fields?)\b[\s\S]{0,80}\b(add|create|insert)\b",
+    re.IGNORECASE,
+)
+
+# Pasted Form Builder field objects ("id" + "type"). Those keys include
+# "label" / "required" and must not be treated as a rename/update of existing fields.
+_FIELD_JSON_PASTE_RE = re.compile(
+    r'"id"\s*:\s*"[^"]+"[\s\S]{0,400}"type"\s*:\s*"[^"]+"'
+    r'|"type"\s*:\s*"[^"]+"[\s\S]{0,400}"id"\s*:\s*"[^"]+"',
     re.IGNORECASE,
 )
 
@@ -296,6 +309,14 @@ def _partial_label_candidates(
     return hits
 
 
+def looks_like_structural_add(prompt: str) -> bool:
+    """True when the admin is inserting fields/sections (including pasted JSON)."""
+    text = prompt or ""
+    if _FIELD_JSON_PASTE_RE.search(text):
+        return True
+    return bool(_ADD_OR_SECTION_INTENT_RE.search(text))
+
+
 def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     """
     Resolve `prompt` to a target field (or the clarification set).
@@ -315,6 +336,10 @@ def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     # --- Step 0: exact field-id mention -----------------------------------
     # Check target clause first so renaming a field to a string that happens
     # to collide with another id doesn't mis-target.
+    # Adding fields (or pasting field JSON) is not an edit of existing ids.
+    if looks_like_structural_add(prompt):
+        return Resolution(outcome=Outcome.NONE)
+
     target_clause = extract_target_clause(prompt)
     id_hits = _exact_id_hits(index, target_clause) if target_clause else []
     if not id_hits and target_clause == (prompt or "").strip():

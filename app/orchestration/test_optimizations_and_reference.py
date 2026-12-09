@@ -125,6 +125,29 @@ def test_label_change_without_naming_field_offers_selectable_options():
     assert len(res.candidates) == 5
 
 
+def test_add_fields_in_section_does_not_clarify():
+    index = build_index(_sample_form())
+    res = resolve_target(
+        index, "these below fields i need to add in the section one"
+    )
+    assert res.outcome is Outcome.NONE
+
+
+def test_pasted_field_json_does_not_clarify_as_label_edit():
+    index = build_index(_sample_form())
+    prompt = """
+add these fields in section one
+{
+  "id": "license_no",
+  "type": "text",
+  "label": {"en": "License No"},
+  "required": true
+}
+"""
+    res = resolve_target(index, prompt)
+    assert res.outcome is Outcome.NONE
+
+
 def test_section_scoped_label_change_resolves_uniquely():
     index = build_index(_sample_form())
     res = resolve_target(

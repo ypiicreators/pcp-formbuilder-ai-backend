@@ -140,7 +140,11 @@ async def run_edit_flow(
         if selection.level is ContextLevel.CLARIFY:
             q = (
                 "Which field would you like to update?"
-                if re.search(r"\b(label|rename|relabel)\b", instruction or "", re.I)
+                if re.search(
+                    r"\b(rename|relabel|change\s+(?:the\s+)?(?:field\s+)?label)\b",
+                    instruction or "",
+                    re.I,
+                )
                 else "Which field did you mean?"
             )
             return EditResult(

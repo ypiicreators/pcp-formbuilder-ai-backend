@@ -314,7 +314,9 @@ Apply the requested changes specifically to the target field(s) listed above. Do
             '- Dropdown from API: setProp datasource {"url","method","payload"}; never use datasource for static lists.\n'
             '- API lookup button: setProp trigger_mode + api_config (endpoint required) on api_trigger. '
             'For field locking, emit ONE setProp property "api_config" with partial keys '
-            '(lock_filled_fields: bool, lock_filled_fields_conditional: "id1,id2") — server merges with existing api_config.'
+            '(lock_filled_fields: bool, lock_filled_fields_conditional: "id1,id2") — server merges with existing api_config. '
+            'When adding auto_fill_mapping entries and lock_filled_fields_conditional already lists ids, '
+            'include the new TARGET field ids in that comma list (not the CustomObject.* response paths).'
         )
     if has_table:
         extra_rules.append(
