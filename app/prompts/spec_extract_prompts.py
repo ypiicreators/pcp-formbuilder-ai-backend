@@ -43,20 +43,34 @@ def build_spec_extract_user_prompt(
     *,
     extracted_text: str | None = None,
     is_reference_adapt: bool = False,
+    document_only: bool = False,
 ) -> str:
     admin = (instruction or "").strip()
     admin_block = f'ADMIN NOTE:\n"""\n{admin}\n"""\n\n' if admin else ""
-    adapt_rules = (
-        "REFERENCE ADAPTATION MODE: The uploaded document is a REFERENCE baseline. "
-        "The ADMIN NOTE overrides the document: INCLUDE any extra sections/fields "
-        "the admin asks to add, OMIT any sections/fields the admin asks to remove "
-        "or exclude, and APPLY any renames or field-type changes requested.\n\n"
-        if is_reference_adapt and admin
-        else ""
-    )
+    if document_only:
+        extra_rules = (
+            "DOCUMENT-ONLY EXTRACTION: List ONLY sections and fields defined in "
+            "the uploaded document. Do not add extra sections the admin mentioned "
+            "(those are applied in a later step). Do not replace the document with "
+            "a previous JSON, canvas form, or a short section list from the admin "
+            "note. Keep every document field.\n\n"
+        )
+    elif is_reference_adapt and admin:
+        extra_rules = (
+            "REFERENCE ADAPTATION MODE: The uploaded document is the BASELINE. "
+            "Keep EVERY section and field from the document unless the admin "
+            "explicitly asks to remove, rename, or replace it. Then APPLY the "
+            "ADMIN NOTE as a delta: INCLUDE extra sections/fields the admin asks "
+            "to add (append them; do not drop document sections to make room), "
+            "OMIT only what the admin asks to remove, and APPLY requested renames. "
+            "Phrases like 'previous json', 'reference document', or 'create a form "
+            "with the document' do NOT authorize omitting document fields.\n\n"
+        )
+    else:
+        extra_rules = ""
     if extracted_text and extracted_text.strip():
         return (
-            f"{admin_block}{adapt_rules}"
+            f"{admin_block}{extra_rules}"
             "The text below was extracted from the uploaded document. "
             "List the sections and fields needed.\n\n"
             'DOCUMENT:\n"""\n'
@@ -64,7 +78,38 @@ def build_spec_extract_user_prompt(
             '"""\n'
         )
     return (
-        f"{admin_block}{adapt_rules}"
+        f"{admin_block}{extra_rules}"
         "The source document is ATTACHED. Read its tables, lists, and headings "
         "and list the sections and fields needed.\n"
+    )
+
+
+SPEC_DELTA_SYSTEM = """\
+You update a FIELD SPEC. You do NOT generate a Form Builder form.
+
+Output ONE compact JSON object, no markdown:
+{"serviceName":null,"sections":[{"title":"exact title","fields":[["exact name","text",""]]}]}
+
+The DOCUMENT SPEC is the source of truth. Apply the ADMIN NOTE as a delta:
+- KEEP every document section and field unless the admin explicitly removes,
+  renames, or replaces it.
+- ADD extra sections/fields the admin requests. Append new sections after the
+  document sections unless the admin specifies order.
+- If the admin names extra sections without listing fields, include typical
+  citizen-form fields for those sections (eKYC, document upload, beneficiary
+  details, permanent/correspondence address).
+- Never output ONLY the admin-listed sections when the document spec has others.
+- "Previous json" / "reference document" means copy field patterns for NEW
+  sections, not drop document fields.
+"""
+
+
+def build_spec_delta_user_prompt(document_spec_json: str, instruction: str) -> str:
+    return (
+        "DOCUMENT SPEC (keep these sections/fields unless explicitly removed):\n"
+        f"{document_spec_json}\n\n"
+        'ADMIN NOTE:\n"""\n'
+        f"{instruction.strip()}\n"
+        '"""\n\n'
+        "Return the updated field spec JSON.\n"
     )

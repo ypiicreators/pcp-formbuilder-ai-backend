@@ -22,6 +22,7 @@ credentials; production passes the factory-built provider.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field as dc_field
 from enum import Enum
 from typing import Any
@@ -33,10 +34,19 @@ from app.core.change_set import (  # fence-tolerant JSON parse
     coerce_form_static_option_values,
 )
 from app.core.form_autofix import ensure_form_l1_defaults
+from app.kb.address_blocks import (
+    address_bundle_key_from_kb,
+    requested_address_section_ids,
+)
+from app.kb.beneficiary_blocks import (
+    beneficiary_bundle_key_from_kb,
+    requested_beneficiary_section_ids,
+)
 from app.kb.binder import bind_kb_to_form
 from app.kb.identity import apply_kb_field_ids
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import build_kb_prompt_block
+from app.kb.recommendations import apply_bundle
 from app.prompts.contract_select import get_system_prompt_for_request
 from app.prompts.system_prompt import get_system_prompt
 from app.prompts.user_prompts import build_nl_prompt, build_repair_prompt
@@ -46,6 +56,25 @@ from app.validation.validator import validate_form
 import logging
 
 logger = logging.getLogger("app.orchestration.generate_flow")
+
+#: Prompts that still need the LLM even when address/beneficiary bundles apply.
+_FORCE_LLM_RE = re.compile(
+    r"\b("
+    r"mobile|e-?mail|document\s+upload|weapon|occupation|"
+    r"declaration|pan\s*number|communication"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def prompt_is_kb_section_blocks_only(description: str | None) -> bool:
+    """True when generate can be served from address and/or beneficiary KB bundles."""
+    text = description or ""
+    if not requested_address_section_ids(text) and not requested_beneficiary_section_ids(
+        text
+    ):
+        return False
+    return not bool(_FORCE_LLM_RE.search(text))
 
 #: Top-level metadata keys the AI must not own (plan v3 §0/§5). Stripped from the
 #: generated form so the output matches the sections-first contract; the admin
@@ -78,6 +107,65 @@ async def run_generate_flow(
         max_repair_attempts = get_settings().max_repair_attempts
 
     kb_snapshot = await fetch_live_kb()
+    addr_ids = requested_address_section_ids(description)
+    ben_ids = requested_beneficiary_section_ids(description)
+    if prompt_is_kb_section_blocks_only(description):
+        form: dict[str, Any] = {"sections": []}
+        warnings: list[str] = []
+        missing: list[str] = []
+        if addr_ids:
+            bundle_key = address_bundle_key_from_kb(kb_snapshot)
+            if bundle_key:
+                form, addr_warnings = apply_bundle(
+                    form,
+                    kb_snapshot,
+                    bundle_key,
+                    only_section_ids=addr_ids,
+                )
+                warnings.extend(addr_warnings)
+                logger.info(
+                    "generate_flow: form from KB address bundle %s (0 LLM tokens)",
+                    bundle_key,
+                )
+            else:
+                logger.warning(
+                    "generate_flow: address sections requested but KB bundle is not "
+                    "published; falling back to LLM"
+                )
+                missing.append("address bundle missing")
+        if ben_ids:
+            bundle_key = beneficiary_bundle_key_from_kb(kb_snapshot)
+            if bundle_key:
+                form, ben_warnings = apply_bundle(
+                    form,
+                    kb_snapshot,
+                    bundle_key,
+                    only_section_ids=ben_ids,
+                )
+                warnings.extend(ben_warnings)
+                logger.info(
+                    "generate_flow: form from KB beneficiary bundle %s (0 LLM tokens)",
+                    bundle_key,
+                )
+            else:
+                logger.warning(
+                    "generate_flow: beneficiary sections requested but KB bundle is "
+                    "not published; falling back to LLM"
+                )
+                missing.append("beneficiary bundle missing")
+        missing.extend(
+            w
+            for w in warnings
+            if "not in the published knowledge base" in w or "has no payload" in w
+        )
+        if form.get("sections") and not missing:
+            return GenerateResult(
+                status=GenerateStatus.PROPOSAL,
+                form=form,
+                warnings=warnings,
+                kb_snapshot=kb_snapshot,
+            )
+
     kb_block = build_kb_prompt_block(kb_snapshot, description, mode="generate")
 
     system_prompt, prompt_tier = get_system_prompt_for_request(

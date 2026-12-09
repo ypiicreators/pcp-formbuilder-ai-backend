@@ -2,12 +2,12 @@
 Document-mode orchestration — uploaded file -> whole form (or adapted reference form).
 
 Supports two major workflows:
-  1. Field-spec / application document (PDF, DOCX, image, plain text):
-     - Deterministic pipe-table parser -> skeleton -> slim enrich call (fast, low tokens).
-     - Layout-agnostic LLM spec extraction -> skeleton -> slim enrich call.
-     - When the admin's instruction asks to adapt the document ("design a similar form
-       with these changes / add X / remove Y"), the instruction overrides verbatim
-       fidelity so additions, removals, and renames are applied.
+    1. Field-spec / application document (PDF, DOCX, image, plain text):
+       - Deterministic pipe-table parser -> skeleton -> slim enrich call (fast, low tokens).
+       - Layout-agnostic LLM spec extraction -> skeleton -> slim enrich call.
+       - When the admin also asks to add/remove/rename sections, the document is
+         extracted first; the instruction is then applied as a delta so extra
+         sections cannot replace fields that came from the upload.
 
   2. Reference Form Builder JSON (`.json` or JSON text with a `"sections"` array):
      - Blank / import instruction -> normalize, bind KB, validate (0 LLM tokens).
@@ -54,8 +54,17 @@ from app.kb.identity import (
     form_field_ids,
     identity_entries,
 )
+from app.kb.address_blocks import (
+    address_bundle_key_from_kb,
+    requested_address_section_ids,
+)
+from app.kb.beneficiary_blocks import (
+    beneficiary_bundle_key_from_kb,
+    requested_beneficiary_section_ids,
+)
 from app.kb.loader import fetch_live_kb
 from app.kb.prompt import KbPromptContext, build_kb_prompt_block
+from app.kb.recommendations import apply_bundle
 from app.orchestration.edit_flow import EditStatus, run_edit_flow
 from app.orchestration.generate_flow import (
     GenerateResult,
@@ -110,6 +119,29 @@ _REFERENCE_ADAPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# True deltas on a document spec (add/remove/rename). Bare "reference document"
+# is NOT enough — that still means "build the uploaded file".
+_SPEC_DELTA_RE = re.compile(
+    r"\b("
+    r"add\s+(?:a\s+|an\s+|one\s+|these\s+|extra\s+|new\s+|the\s+)?|"
+    r"remove\s+|delete\s+|rename\s+|replace\s+|"
+    r"except|instead\s+of|without\s+(?:the\s+)?|"
+    r"only\s+include|only\s+keep|"
+    r"similar|adapt|"
+    r"with\s+(?:these|following|some)\s+changes"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SPEC_REMOVAL_RE = re.compile(
+    r"\b("
+    r"remove\s+|delete\s+|rename\s+|replace\s+|"
+    r"except|instead\s+of|without\s+(?:the\s+)?|"
+    r"only\s+include|only\s+keep"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Signals a broad redesign / brand-new service inspired by a reference JSON, where
 # full compact Reference-Adapt generation is cleaner than field-level change-sets.
 _BROAD_REDESIGN_RE = re.compile(
@@ -133,6 +165,122 @@ def instruction_is_reference_adapt(instruction: str | None) -> bool:
     if not text:
         return False
     return bool(_REFERENCE_ADAPT_RE.search(text))
+
+
+def instruction_needs_spec_delta(instruction: str | None) -> bool:
+    """True when extra sections/fields or removals should be applied after document extract."""
+    text = (instruction or "").strip()
+    if not text:
+        return False
+    return bool(_SPEC_DELTA_RE.search(text))
+
+
+def instruction_is_additive_only(instruction: str | None) -> bool:
+    """True when the admin only asked to add sections/fields (no remove/rename)."""
+    if not instruction_needs_spec_delta(instruction):
+        return False
+    return not bool(_SPEC_REMOVAL_RE.search(instruction or ""))
+
+
+#: Phrases that map to published address / beneficiary KB bundles. Longer first.
+_KB_COVERED_SECTION_RES = [
+    re.compile(
+        r"permanent\s+address(?:es)?(?:\s+and\s+(?:location\s+details|"
+        r"correspondence\s+address|correspondance\s+address))?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"correspondence\s+address(?:es)?", re.IGNORECASE),
+    re.compile(r"correspondance\s+address(?:es)?", re.IGNORECASE),
+    re.compile(r"beneficiary['’]?s?\s+e-?kyc", re.IGNORECASE),
+    re.compile(r"applicant['’]?s?\s+e-?kyc", re.IGNORECASE),
+    re.compile(r"beneficiary\s+details", re.IGNORECASE),
+    re.compile(r"applicant\s+details", re.IGNORECASE),
+    re.compile(r"address\s+details", re.IGNORECASE),
+]
+
+
+def instruction_requests_kb_bundles(instruction: str | None) -> bool:
+    text = instruction or ""
+    return bool(requested_address_section_ids(text)) or bool(
+        requested_beneficiary_section_ids(text)
+    )
+
+
+def strip_kb_section_phrases(instruction: str | None) -> str:
+    """Remove extras that will be inserted from KB so spec-delta can ignore them."""
+    text = instruction or ""
+    for pat in _KB_COVERED_SECTION_RES:
+        text = pat.sub("", text)
+    text = re.sub(r"(?:,\s*){2,}", ", ", text)
+    text = re.sub(r"sections\s*[-:]\s*,+\s*", "Sections - ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+,", ",", text)
+    text = re.sub(r",\s*$", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def spec_delta_instruction(instruction: str | None) -> str | None:
+    """Instruction for the spec-delta LLM, or None when KB bundles cover the extras."""
+    text = (instruction or "").strip()
+    if not instruction_needs_spec_delta(text):
+        return None
+    if not instruction_requests_kb_bundles(text):
+        return text
+    stripped = strip_kb_section_phrases(text)
+    if not instruction_needs_spec_delta(stripped):
+        return None
+    listed = re.search(r"sections\s*[-:]\s*(.*)", stripped, re.IGNORECASE | re.DOTALL)
+    if listed is not None and not re.sub(r"[\s,]+", "", listed.group(1)):
+        return None
+    return stripped
+
+
+def apply_instruction_kb_bundles(
+    form: dict[str, Any],
+    instruction: str | None,
+    kb_snapshot: list[dict[str, Any]] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Append published address / beneficiary sections requested in the prompt."""
+    warnings: list[str] = []
+    text = instruction or ""
+    addr_ids = requested_address_section_ids(text)
+    ben_ids = requested_beneficiary_section_ids(text)
+    if not addr_ids and not ben_ids:
+        return form, warnings
+    entries = kb_snapshot or []
+    if addr_ids:
+        key = address_bundle_key_from_kb(entries)
+        if key:
+            form, extra = apply_bundle(
+                form, entries, key, only_section_ids=addr_ids
+            )
+            warnings.extend(extra)
+            logger.info(
+                "document_flow: inserted address sections from KB bundle %s (0 LLM tokens)",
+                key,
+            )
+        else:
+            warnings.append(
+                "Address sections were requested but the Knowledge Base bundle "
+                "is not published."
+            )
+    if ben_ids:
+        key = beneficiary_bundle_key_from_kb(entries)
+        if key:
+            form, extra = apply_bundle(
+                form, entries, key, only_section_ids=ben_ids
+            )
+            warnings.extend(extra)
+            logger.info(
+                "document_flow: inserted beneficiary sections from KB bundle %s (0 LLM tokens)",
+                key,
+            )
+        else:
+            warnings.append(
+                "Beneficiary details were requested but the Knowledge Base bundle "
+                "is not published."
+            )
+    return form, warnings
 
 
 @dataclass
@@ -217,19 +365,17 @@ async def run_document_flow(
         append,
     )
 
-    adapt = instruction_is_reference_adapt(instruction)
     extract_provider = fast_provider or provider
     parsed_spec = await _resolve_spec(
         prepared,
         instruction,
         extract_provider,
-        is_reference_adapt=adapt,
     )
     if parsed_spec:
         logger.info(
-            "document_flow: spec enrich path sections=%d adapt=%s",
+            "document_flow: spec enrich path sections=%d delta=%s",
             len(parsed_spec.sections),
-            adapt,
+            bool(spec_delta_instruction(instruction)),
         )
         from app.orchestration import spec_enrich_flow
 
@@ -331,36 +477,40 @@ async def run_document_flow_stream(
         _kb_bound_finalize(_finalize_document_result, kb_snapshot, instruction)
     )
 
-    adapt = instruction_is_reference_adapt(instruction)
     extract_provider = fast_provider or provider
-
-    # When the admin wants to adapt/modify a doc ("similar form but remove X, add Y"),
-    # use LLM spec extraction so the instruction can add/remove/rename sections cleanly
-    # instead of forcing verbatim pipe-table parsing.
-    parsed_spec = (
-        None
-        if adapt
-        else (_parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None)
-    )
+    parsed_spec = _parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None
     if parsed_spec is None:
-        yield progress_event(
-            "spec",
-            "Adapting document structure to your instructions…"
-            if adapt
-            else "Understanding the document structure…",
-        )
+        yield progress_event("spec", "Understanding the document structure…")
         parsed_spec = await _extract_spec_traced(
             prepared,
             instruction,
             extract_provider,
-            is_reference_adapt=adapt,
+            document_only=True,
+        )
+
+    delta_instruction = spec_delta_instruction(instruction)
+    if parsed_spec and delta_instruction:
+        yield progress_event(
+            "spec",
+            "Adding the extra sections and changes from your instruction…",
+        )
+        parsed_spec = await _apply_spec_delta_traced(
+            parsed_spec,
+            delta_instruction,
+            extract_provider,
+        )
+    elif parsed_spec and instruction_requests_kb_bundles(instruction):
+        yield progress_event(
+            "spec",
+            "Adding address and beneficiary sections from the Knowledge Base…",
         )
 
     if parsed_spec:
         logger.info(
-            "document_flow(stream): spec enrich path sections=%d adapt=%s",
+            "document_flow(stream): spec enrich path sections=%d delta=%s kb_bundles=%s",
             len(parsed_spec.sections),
-            adapt,
+            bool(delta_instruction),
+            instruction_requests_kb_bundles(instruction),
         )
         from app.orchestration import spec_enrich_flow
 
@@ -646,17 +796,22 @@ async def _extract_spec_traced(
     provider: LLMProvider,
     *,
     is_reference_adapt: bool = False,
+    document_only: bool = False,
 ):
     """Layout-agnostic fallback: model lists sections/fields, then enrich runs as usual."""
     from app.orchestration.spec_extract_flow import extract_spec_from_document
 
     attachments = [prepared.attachment] if prepared.attachment else None
+    extract_instruction = (
+        None if document_only and instruction_is_additive_only(instruction) else instruction
+    )
     parsed = await extract_spec_from_document(
         provider,
         extracted_text=prepared.extracted_text,
-        instruction=instruction,
+        instruction=extract_instruction,
         attachments=attachments,
-        is_reference_adapt=is_reference_adapt,
+        is_reference_adapt=is_reference_adapt and not document_only,
+        document_only=document_only,
     )
     if parsed is None:
         logger.warning(
@@ -666,6 +821,21 @@ async def _extract_spec_traced(
     return parsed
 
 
+async def _apply_spec_delta_traced(
+    document_spec,
+    instruction: str | None,
+    provider: LLMProvider,
+):
+    from app.orchestration.spec_extract_flow import apply_instruction_to_spec
+
+    return await apply_instruction_to_spec(
+        document_spec,
+        instruction or "",
+        provider,
+        additive=instruction_is_additive_only(instruction),
+    )
+
+
 async def _resolve_spec(
     prepared: _Prepared,
     instruction: str | None,
@@ -673,16 +843,19 @@ async def _resolve_spec(
     *,
     is_reference_adapt: bool = False,
 ):
-    if not is_reference_adapt:
-        parsed = _parse_spec_traced(prepared.extracted_text)
-        if parsed is not None:
-            return parsed
-    return await _extract_spec_traced(
-        prepared,
-        instruction,
-        provider,
-        is_reference_adapt=is_reference_adapt,
-    )
+    parsed = _parse_spec_traced(prepared.extracted_text)
+    if parsed is None:
+        parsed = await _extract_spec_traced(
+            prepared,
+            instruction,
+            provider,
+            is_reference_adapt=is_reference_adapt,
+            document_only=True,
+        )
+    delta_instruction = spec_delta_instruction(instruction)
+    if parsed is not None and delta_instruction:
+        parsed = await _apply_spec_delta_traced(parsed, delta_instruction, provider)
+    return parsed
 
 
 def _timed_finalize(finalize):
@@ -729,6 +902,10 @@ def _kb_bound_finalize(
                 generated, kb_snapshot, reserved_ids=form_field_ids(base_form)
             )
             extra.extend(id_warnings)
+        generated, bundle_warnings = apply_instruction_kb_bundles(
+            generated, user_text, kb_snapshot
+        )
+        extra.extend(bundle_warnings)
         generated, pair_warnings = ensure_punjabi_pairs(generated)
         extra.extend(pair_warnings)
         generated = coerce_dependency_lists(generated)

@@ -8,6 +8,7 @@ the form so section count and field names stay faithful to the document.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -16,10 +17,17 @@ from app.core.change_set import _loads_tolerant
 from app.core.caption_conditions import apply_caption_conditions
 from app.core.doc_chrome import ensure_live_capture_photos
 from app.core.doc_content_gate import document_is_not_a_form, spec_looks_like_junk
-from app.core.doc_spec_parser import ParsedFieldSpec, spec_from_object
+from app.core.doc_spec_parser import (
+    ParsedFieldSpec,
+    compact_spec_json,
+    spec_from_object,
+    union_field_specs,
+)
 from app.core.doc_trace import stage
 from app.prompts.spec_extract_prompts import (
+    SPEC_DELTA_SYSTEM,
     SPEC_EXTRACT_SYSTEM,
+    build_spec_delta_user_prompt,
     build_spec_extract_user_prompt,
 )
 from app.providers.base import Attachment, LLMError, LLMProvider
@@ -94,6 +102,7 @@ async def extract_spec_from_document(
     instruction: str | None,
     attachments: list[Attachment] | None = None,
     is_reference_adapt: bool = False,
+    document_only: bool = False,
 ) -> ParsedFieldSpec | None:
     """Ask the model for a canonical spec. Returns None if the output is unusable."""
     if not (extracted_text or "").strip() and not attachments:
@@ -106,6 +115,7 @@ async def extract_spec_from_document(
         instruction,
         extracted_text=extracted_text,
         is_reference_adapt=is_reference_adapt,
+        document_only=document_only,
     )
     settings = get_settings()
     caps = [settings.doc_spec_extract_max_tokens]
@@ -155,3 +165,59 @@ async def extract_spec_from_document(
             return parsed
         st["result"] = last_err
         return None
+
+
+async def apply_instruction_to_spec(
+    document_spec: ParsedFieldSpec,
+    instruction: str,
+    provider: LLMProvider,
+    *,
+    additive: bool = False,
+) -> ParsedFieldSpec:
+    """
+    Apply an admin add/remove/rename instruction to an already-extracted
+    document spec. Additive instructions are unioned back onto the document
+    spec so extra sections cannot replace document fields.
+    """
+    text = (instruction or "").strip()
+    if not text:
+        return document_spec
+    user = build_spec_delta_user_prompt(
+        json.dumps(compact_spec_json(document_spec), ensure_ascii=False),
+        text,
+    )
+    settings = get_settings()
+    cap = settings.doc_spec_extract_max_tokens
+    with stage(logger, "spec_delta", additive=additive) as st:
+        try:
+            raw = await provider.generate(
+                SPEC_DELTA_SYSTEM,
+                user,
+                max_tokens=cap,
+            )
+        except LLMError as exc:
+            logger.warning("spec_delta: LLM error (%s); keeping document spec", exc)
+            st["result"] = "llm_error"
+            return document_spec
+        obj, err = _loads_spec_json(raw)
+        if err or not isinstance(obj, dict):
+            logger.warning("spec_delta: not JSON (%s); keeping document spec", err or "not an object")
+            st["result"] = "not_json"
+            return document_spec
+        parsed = spec_from_object(obj)
+        if parsed is None:
+            logger.warning("spec_delta: empty spec; keeping document spec")
+            st["result"] = "empty"
+            return document_spec
+        if additive:
+            parsed = union_field_specs(document_spec, parsed) or document_spec
+        st["sections"] = len(parsed.sections)
+        st["fields"] = sum(len(s.fields) for s in parsed.sections)
+        logger.info(
+            "spec_delta: sections=%d fields=%d titles=%s additive=%s",
+            st["sections"],
+            st["fields"],
+            [s.title for s in parsed.sections],
+            additive,
+        )
+        return parsed

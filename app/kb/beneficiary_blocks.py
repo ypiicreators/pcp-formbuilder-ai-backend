@@ -1,0 +1,384 @@
+"""Canonical Applicant / Beneficiary Details sections from the reference form JSON.
+
+eKYC is a separate section and is inserted only when the prompt names eKYC.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+EKYC_SECTION_ID = "beneficiary_ekyc"
+DETAILS_SECTION_ID = "applicant_details"
+BENEFICIARY_POLICY_KEY = "policy.beneficiary_details"
+BENEFICIARY_BUNDLE_KEY = "bundle.beneficiary_details"
+
+_DETAILS_RE = re.compile(
+    r"\b(?:beneficiary|applicant)(?:\s+(?:beneficiary|applicant))?\s+"
+    r"(?:details|section|sections|information|block|fields?|identity)\b"
+    r"|"
+    r"\bapplicant\s*/\s*beneficiary\b",
+    re.IGNORECASE,
+)
+_EKYC_RE = re.compile(
+    r"\b(?:beneficiary|applicant).{0,40}e-?kyc\b|\be-?kyc\b",
+    re.IGNORECASE,
+)
+_OTHER_FORM_INTENT_RE = re.compile(
+    r"\b("
+    r"address|permanent|correspondence|correspondance|mobile|email|"
+    r"document\s+upload|weapon|occupation|declaration|pan\s*number|"
+    r"communication"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NAME_EN_RE = r"^(?!.*\s{2})[A-Za-z\s]+$"
+_NAME_PA_RE = r"^[\u0A00-\u0A7F]+(?:\s[\u0A00-\u0A7F]+)*$"
+
+
+def _lab(en: str, pa: str) -> dict[str, str]:
+    return {"en": en, "pa": pa}
+
+
+def _ph(en: str, pa: str) -> dict[str, str]:
+    return {"en": en, "pa": pa}
+
+
+def _config(ref_type: str) -> dict[str, Any]:
+    return {
+        "url": "api/um/Config/GetConfigtDList",
+        "method": "POST",
+        "payload": {
+            "ApiKey": "",
+            "OrgId": 0,
+            "ApiParams": {"RefType": ref_type},
+        },
+    }
+
+
+def _relation_mapping(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "url": "api/um/Config/GetRelationMappingList",
+        "method": "POST",
+        "payload": {
+            "ApiKey": "",
+            "OrgId": 0,
+            "ApiParams": params,
+        },
+    }
+
+
+def _name(
+    fid: str,
+    *,
+    en: str,
+    pa: str,
+    placeholder_en: str,
+    placeholder_pa: str,
+    punjabi: bool,
+    twin: str | None = None,
+    required: bool = True,
+    ekyc: str | None = None,
+    profile: str | None = None,
+    lock: bool = False,
+    visible_when: dict[str, Any] | None = None,
+    depends_on: list[str] | None = None,
+) -> dict[str, Any]:
+    field: dict[str, Any] = {
+        "id": fid,
+        "type": "text",
+        "label": _lab(en, pa),
+        "placeholder": _ph(placeholder_en, placeholder_pa),
+        "required": required,
+        "validators": [
+            {"type": "maxLength", "value": 50},
+            {
+                "type": "regex",
+                "pattern": _NAME_PA_RE if punjabi else _NAME_EN_RE,
+                "errorMessage": _lab(
+                    "Enter valid Punjabi name" if punjabi else "Enter valid name",
+                    "ਵੈਧ ਪੰਜਾਬੀ ਨਾਮ ਦਰਜ ਕਰੋ" if punjabi else "ਵੈਧ ਨਾਮ ਦਰਜ ਕਰੋ",
+                ),
+            },
+        ],
+    }
+    if twin:
+        field["transliteration"] = True
+        field["transliterationField"] = twin
+    if ekyc:
+        field["source"] = "beneficiary_aadhaar_ekyc"
+        field["autoFillFormAadharEkyc"] = ekyc
+    if profile:
+        field["autofillFromProfile"] = profile
+    if lock:
+        field["lockAfterAutoFill"] = True
+    if visible_when:
+        field["visibleWhen"] = visible_when
+        field["clearOnHide"] = True
+    if depends_on:
+        field["dependsOn"] = depends_on
+    return field
+
+
+def beneficiary_ekyc_section() -> dict[str, Any]:
+    return {
+        "id": EKYC_SECTION_ID,
+        "title": _lab(
+            "Applicant’s eKYC (Recommended for faster processing)",
+            "ਬਿਨੈਕਾਰ ਦੀ eKYC (ਪ੍ਰਕਿਰਿਆ ਤੇਜ਼ ਕਰਨ ਲਈ ਵਿਕੱਲਪ ਚੁਣਿਆ ਜਾ ਸਕਦਾ ਹੈ ) ",
+        ),
+        "fields": [
+            {
+                "id": "beneficiary_aadhaar_ekyc",
+                "type": "beneficiary_aadhaar_ekyc",
+                "label": _lab("Applicant Aadhaar eKYC", "ਬਿਨੈਕਾਰ ਆਧਾਰ ਈ-ਕੇਵਾਈਸੀ"),
+            }
+        ],
+    }
+
+
+def beneficiary_details_section() -> dict[str, Any]:
+    married = {"marital_status": ["82"]}
+    return {
+        "id": DETAILS_SECTION_ID,
+        "title": _lab(
+            "Applicant / Beneficiary Details",
+            "ਬਿਨੈਕਾਰ / ਲਾਭਪਾਤਰੀ ਦੇ ਵੇਰਵੇ",
+        ),
+        "fields": [
+            {
+                "id": "beneficiary_salutation",
+                "type": "select",
+                "label": _lab("Applicant Title", "ਅਰਜ਼ੀਕਾਰ ਦਾ ਸਿਰਲੇਖ"),
+                "placeholder": _ph("Select Title", "ਸਿਰਲੇਖ ਚੁਣੋ"),
+                "required": True,
+                "datasource": _config("SalutationMeta"),
+                "autofillFromProfile": "SalutationMeta",
+            },
+            _name(
+                "applicant_name",
+                en="Name (English)",
+                pa="ਨਾਮ (ਅੰਗਰੇਜ਼ੀ)",
+                placeholder_en="Full Name",
+                placeholder_pa="ਪੂਰਾ ਨਾਮ",
+                punjabi=False,
+                twin="applicant_name_pa",
+                ekyc="Name",
+                profile="Name.en",
+                lock=True,
+            ),
+            _name(
+                "applicant_name_pa",
+                en="Name (Punjabi)",
+                pa="ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_en="ਪੂਰਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_pa="ਪੂਰਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                punjabi=True,
+            ),
+            _name(
+                "father_husband_name",
+                en="Father / Husband Name (English)",
+                pa="ਪਿਤਾ / ਪਤੀ ਦਾ ਨਾਮ (ਅੰਗਰੇਜ਼ੀ)",
+                placeholder_en="Father/Husband Name",
+                placeholder_pa="ਪਿਤਾ/ਪਤੀ ਦਾ ਨਾਮ",
+                punjabi=False,
+                twin="father_husband_name_pa",
+                profile="FatherName.en",
+            ),
+            _name(
+                "father_husband_name_pa",
+                en="Father / Husband Name (Punjabi)",
+                pa="ਪਿਤਾ / ਪਤੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_en="ਪਿਤਾ/ਪਤੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_pa="ਪਿਤਾ/ਪਤੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                punjabi=True,
+            ),
+            _name(
+                "mother_name",
+                en="Mother's Name (English)",
+                pa="ਮਾਤਾ ਦਾ ਨਾਮ (ਅੰਗਰੇਜ਼ੀ)",
+                placeholder_en="Mother's Name",
+                placeholder_pa="ਮਾਤਾ ਦਾ ਨਾਮ",
+                punjabi=False,
+                twin="mother_name_pa",
+                profile="MotherName.en",
+            ),
+            _name(
+                "mother_name_pa",
+                en="Mother's Name (Punjabi)",
+                pa="ਮਾਤਾ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_en="ਮਾਤਾ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_pa="ਮਾਤਾ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                punjabi=True,
+            ),
+            {
+                "id": "gender",
+                "type": "select",
+                "label": _lab("Gender", "ਲਿੰਗ"),
+                "placeholder": _ph("Select gender", "ਲਿੰਗ ਚੁਣੋ"),
+                "required": True,
+                "datasource": _relation_mapping(
+                    {
+                        "RefType": "Gender",
+                        "SalutationId": "beneficiary_salutation",
+                        "GenderId": None,
+                        "MaritalStatusId": None,
+                    }
+                ),
+                "dependsOn": ["beneficiary_salutation"],
+                "source": "beneficiary_aadhaar_ekyc",
+                "autoFillFormAadharEkyc": "Gender",
+                "autofillFromProfile": "Gender",
+            },
+            {
+                "id": "date_of_birth",
+                "type": "date",
+                "label": _lab("Date of Birth", "ਜਨਮ ਤਾਰੀਖ"),
+                "placeholder": _ph("DD/MM/YYYY", "ਦਿਨ/ਮਹੀਨਾ/ਸਾਲ"),
+                "required": True,
+                "validators": [{"type": "maxDate", "value": "today"}],
+                "source": "beneficiary_aadhaar_ekyc",
+                "autoFillFormAadharEkyc": "DOB",
+                "lockAfterAutoFill": True,
+                "autofillFromProfile": "Dob",
+                "format": "DD/MM/YYYY",
+            },
+            {
+                "id": "age",
+                "type": "calculated",
+                "label": _lab("Age (Auto-calculated)", "ਉਮਰ (ਆਟੋ ਕੈਲਕੁਲੇਟਿਡ)"),
+                "readonly": True,
+                "formula": "calculateAge(date_of_birth)",
+            },
+            {
+                "id": "marital_status",
+                "type": "select",
+                "label": _lab("Marital Status", "ਵਿਆਹਿਕ ਸਥਿਤੀ"),
+                "placeholder": _ph(
+                    "Select marital status", "ਵਿਆਹੁਤਾ ਸਥਿਤੀ ਦੀ ਚੋਣ ਕਰੋ"
+                ),
+                "required": True,
+                "datasource": _relation_mapping(
+                    {
+                        "RefType": "MaritalStatus",
+                        "RelationId": "relation_with_beneficiary",
+                        "SalutationId": "beneficiary_salutation",
+                        "GenderId": "gender",
+                        "MaritalStatusId": None,
+                    }
+                ),
+                "dependsOn": ["gender"],
+                "autofillFromProfile": "MaritalStatus",
+            },
+            _name(
+                "spouse_name",
+                en="Spouse Name (English)",
+                pa="ਪਤੀ/ਪਤਨੀ ਦਾ ਨਾਮ (ਅੰਗਰੇਜ਼ੀ)",
+                placeholder_en="Spouse Name",
+                placeholder_pa="ਜੀਵਨ ਸਾਥੀ ਦਾ ਨਾਮ",
+                punjabi=False,
+                twin="spouse_name_pa",
+                profile="SpouseName.en",
+                visible_when=married,
+                depends_on=["marital_status"],
+            ),
+            _name(
+                "spouse_name_pa",
+                en="Spouse Name (Punjabi)",
+                pa="ਪਤੀ/ਪਤਨੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_en="ਜੀਵਨ ਸਾਥੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                placeholder_pa="ਜੀਵਨ ਸਾਥੀ ਦਾ ਨਾਮ (ਪੰਜਾਬੀ)",
+                punjabi=True,
+                visible_when=married,
+                depends_on=["marital_status"],
+            ),
+            {
+                "id": "beneficiary_photo",
+                "type": "live_capture",
+                "label": _lab(
+                    "Upload Beneficiary Photograph",
+                    "ਲਾਭਪਾਤਰੀ ਦੀ ਲਾਈਵ ਫੋਟੋ",
+                ),
+                "required": True,
+                "validators": [{"type": "minResolution", "width": 200, "height": 200}],
+                "allowedTypes": ["jpg", "jpeg", "png"],
+                "maxSizeMB": 3,
+                "DocumentType": _lab(
+                    "Beneficiary Photograph", "ਲਾਭਪਾਤਰੀ ਦੀ ਤਸਵੀਰ"
+                ),
+            },
+            {
+                "id": "beneficiary_name",
+                "type": "concatenate",
+                "label": _lab("beneficiary_name", "ਜੋੜੇ ਗਏ ਫੀਲਡ"),
+                "placeholder": _ph(
+                    "Combined values will appear here",
+                    "ਸੰਯੁਕਤ ਮੁੱਲ ਇੱਥੇ ਦਿਖਾਈ ਦੇਣਗੇ",
+                ),
+                "readonly": True,
+                "hidden": True,
+                "concatenateFields": ["applicant_name"],
+                "concatenateSeparator": " ",
+            },
+            {
+                "id": "beneficiary_name_pa",
+                "type": "concatenate",
+                "label": _lab(
+                    "beneficiary_name (Punjabi)",
+                    "ਜੋੜੇ ਗਏ ਫੀਲਡ (Copy)",
+                ),
+                "placeholder": _ph(
+                    "Combined values will appear here",
+                    "ਸੰਯੁਕਤ ਮੁੱਲ ਇੱਥੇ ਦਿਖਾਈ ਦੇਣਗੇ",
+                ),
+                "readonly": True,
+                "hidden": True,
+                "concatenateFields": ["applicant_name_pa"],
+                "concatenateSeparator": " ",
+            },
+        ],
+    }
+
+
+def requested_beneficiary_section_ids(instruction: str | None) -> list[str]:
+    """Which beneficiary sections the prompt is asking to add.
+
+    Generic “beneficiary details” / “applicant details” maps to applicant_details
+    in JSON field order. eKYC is added only when named.
+    """
+    text = (instruction or "").strip()
+    if not text:
+        return []
+    want_details = bool(_DETAILS_RE.search(text))
+    want_ekyc = bool(_EKYC_RE.search(text))
+    ids: list[str] = []
+    if want_ekyc:
+        ids.append(EKYC_SECTION_ID)
+    if want_details:
+        ids.append(DETAILS_SECTION_ID)
+    return ids
+
+
+def instruction_asks_for_beneficiary_sections(instruction: str | None) -> bool:
+    return bool(requested_beneficiary_section_ids(instruction))
+
+
+def prompt_is_beneficiary_block_only(instruction: str | None) -> bool:
+    if not requested_beneficiary_section_ids(instruction):
+        return False
+    return not bool(_OTHER_FORM_INTENT_RE.search(instruction or ""))
+
+
+def beneficiary_bundle_key_from_kb(entries: list[dict[str, Any]] | None) -> str | None:
+    for entry in entries or []:
+        if entry.get("key") != BENEFICIARY_POLICY_KEY:
+            continue
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        key = str(payload.get("bundleKey") or "").strip()
+        if key:
+            return key
+    for entry in entries or []:
+        if entry.get("key") == BENEFICIARY_BUNDLE_KEY and entry.get("kind") == "bundle":
+            return BENEFICIARY_BUNDLE_KEY
+    return None

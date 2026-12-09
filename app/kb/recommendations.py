@@ -280,6 +280,8 @@ def apply_bundle(
     form: dict[str, Any],
     entries: list[dict[str, Any]],
     bundle_key: str,
+    *,
+    only_section_ids: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Insert bundle fields; skip ids already on the form. Bind APIs/templates after."""
     warnings: list[str] = []
@@ -289,6 +291,16 @@ def apply_bundle(
     payload = bundle.get("payload")
     if not isinstance(payload, dict):
         return form, [f'KB bundle "{bundle_key}" has no payload.']
+    raw_sections = payload.get("sections")
+    if isinstance(raw_sections, list) and raw_sections:
+        if only_section_ids:
+            allow = {str(s) for s in only_section_ids}
+            raw_sections = [
+                sec
+                for sec in raw_sections
+                if isinstance(sec, dict) and str(sec.get("id") or "") in allow
+            ]
+        return _insert_sections(form, entries, raw_sections, warnings)
     placement = payload.get("placement") if isinstance(payload.get("placement"), dict) else {}
     return _insert_fields(
         form,
@@ -297,6 +309,71 @@ def apply_bundle(
         placement,
         warnings,
     )
+
+
+def _insert_sections(
+    form: dict[str, Any],
+    entries: list[dict[str, Any]],
+    raw_sections: list[Any],
+    warnings: list[str],
+) -> tuple[dict[str, Any], list[str]]:
+    """Append whole sections from a bundle payload (skip existing section/field ids)."""
+    out = copy.deepcopy(form)
+    if not isinstance(out.get("sections"), list):
+        out["sections"] = []
+    existing_sections = {
+        str(s.get("id"))
+        for s in out["sections"]
+        if isinstance(s, dict) and s.get("id")
+    }
+    existing_fields = {str(f.get("id")) for f in _walk_fields(out)}
+    added_sections = 0
+    added_fields = 0
+    for raw in raw_sections:
+        if not isinstance(raw, dict):
+            continue
+        sec_id = str(raw.get("id") or "").strip()
+        if not sec_id:
+            continue
+        title = raw.get("title")
+        if not isinstance(title, dict):
+            title = {"en": loc_en(title, sec_id.replace("_", " ").title())}
+        fields_in: list[dict[str, Any]] = []
+        for item in raw.get("fields") or []:
+            if not isinstance(item, dict):
+                continue
+            expanded = _expand_bundle_field(item, entries)
+            if not expanded:
+                continue
+            if expanded["id"] in existing_fields:
+                warnings.append(f'Skipped "{expanded["id"]}" — already on the form.')
+                continue
+            fields_in.append(expanded)
+            existing_fields.add(expanded["id"])
+        if sec_id in existing_sections:
+            dest = next(
+                s for s in out["sections"] if isinstance(s, dict) and s.get("id") == sec_id
+            )
+            dest.setdefault("fields", [])
+            if not isinstance(dest["fields"], list):
+                dest["fields"] = []
+            dest["fields"].extend(fields_in)
+            added_fields += len(fields_in)
+            continue
+        out["sections"].append({"id": sec_id, "title": title, "fields": fields_in})
+        existing_sections.add(sec_id)
+        added_sections += 1
+        added_fields += len(fields_in)
+    if not added_sections and not added_fields:
+        warnings.append("No new sections were added from the Knowledge Base bundle.")
+        return out, warnings
+    bound, bind_warnings = bind_kb_to_form(out, entries, "follow-up")
+    warnings.extend(bind_warnings)
+    warnings.append(
+        f"Added {added_sections} section(s) and {added_fields} field(s) "
+        "from Knowledge Base bundle."
+    )
+    return bound, warnings
 
 
 def _resolve_section(form: dict[str, Any], placement: dict[str, Any]) -> dict[str, Any]:

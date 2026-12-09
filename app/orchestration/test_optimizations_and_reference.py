@@ -484,3 +484,88 @@ def test_instruction_is_reference_adapt_detection():
     assert not document_flow.instruction_is_reference_adapt(
         "Implement every section and field."
     )
+
+
+_USER_DOC_PLUS_SECTIONS = (
+    "Please create a form with the reference document provided.\n"
+    "Add these sections and fields in that section according to the previous json "
+    "with the reference document details :\n"
+    "Sections - Beneficiary's eKYC, Document Upload, Beneficiary Details, "
+    "Permanent address and correspondence address"
+)
+
+
+def test_add_sections_prompt_is_additive_delta_not_document_replace():
+    assert document_flow.instruction_needs_spec_delta(_USER_DOC_PLUS_SECTIONS)
+    assert document_flow.instruction_is_additive_only(_USER_DOC_PLUS_SECTIONS)
+    assert not document_flow.instruction_needs_spec_delta(
+        "Please create a form with the reference document provided."
+    )
+    assert not document_flow.instruction_is_additive_only(
+        "Design a similar form but remove father details and add bank account"
+    )
+
+
+def test_doc_plus_sections_uses_kb_bundles_and_keeps_document_upload_delta():
+    from app.kb.address_blocks import (
+        CORRESPONDENCE_SECTION_ID,
+        PERMANENT_SECTION_ID,
+        requested_address_section_ids,
+    )
+    from app.kb.beneficiary_blocks import (
+        DETAILS_SECTION_ID,
+        EKYC_SECTION_ID,
+        requested_beneficiary_section_ids,
+    )
+    from app.kb.core_pack import BUNDLES, POLICIES
+
+    assert document_flow.instruction_requests_kb_bundles(_USER_DOC_PLUS_SECTIONS)
+    assert requested_address_section_ids(_USER_DOC_PLUS_SECTIONS) == [
+        PERMANENT_SECTION_ID,
+        CORRESPONDENCE_SECTION_ID,
+    ]
+    assert requested_beneficiary_section_ids(_USER_DOC_PLUS_SECTIONS) == [
+        EKYC_SECTION_ID,
+        DETAILS_SECTION_ID,
+    ]
+    delta = document_flow.spec_delta_instruction(_USER_DOC_PLUS_SECTIONS)
+    assert delta is not None
+    assert "Document Upload" in delta
+    assert "Permanent address" not in delta
+    assert "Beneficiary Details" not in delta
+    assert "eKYC" not in delta
+
+    form = {
+        "sections": [
+            {
+                "id": "affidavit_details",
+                "title": {"en": "Affidavit Details"},
+                "fields": [
+                    {"id": "deponent_name", "type": "text", "label": {"en": "Name"}}
+                ],
+            }
+        ]
+    }
+    live = [
+        {
+            "key": e.key,
+            "kind": e.kind.value,
+            "title": e.title,
+            "body": e.body,
+            "appliesTo": e.appliesTo.model_dump(),
+            "payload": e.payload,
+        }
+        for e in POLICIES + BUNDLES
+    ]
+    updated, warnings = document_flow.apply_instruction_kb_bundles(
+        form, _USER_DOC_PLUS_SECTIONS, live
+    )
+    ids = [s["id"] for s in updated["sections"]]
+    assert ids == [
+        "affidavit_details",
+        PERMANENT_SECTION_ID,
+        CORRESPONDENCE_SECTION_ID,
+        EKYC_SECTION_ID,
+        DETAILS_SECTION_ID,
+    ]
+    assert any("Knowledge Base bundle" in w for w in warnings)

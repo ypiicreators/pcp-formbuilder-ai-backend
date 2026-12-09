@@ -52,6 +52,17 @@ from app.core.context_selector import (
     select_context_for_ids,
 )
 from app.core.fast_edit import try_apply_fast_edit
+from app.kb.address_blocks import (
+    address_bundle_key_from_kb,
+    instruction_asks_for_address_sections,
+    requested_address_section_ids,
+)
+from app.kb.beneficiary_blocks import (
+    beneficiary_bundle_key_from_kb,
+    instruction_asks_for_beneficiary_sections,
+    requested_beneficiary_section_ids,
+)
+from app.kb.recommendations import apply_bundle
 from app.core.form_index import build_index
 from app.core.target_resolver import (
     MIN_SCORE,
@@ -129,6 +140,87 @@ async def run_edit_flow(
     settings = get_settings()
     if max_repair_attempts is None:
         max_repair_attempts = settings.max_repair_attempts
+
+    # Canonical address / beneficiary sections come from published KB bundles —
+    # never wait on a change-set LLM call (those payloads truncate at max_tokens).
+    want_address = instruction_asks_for_address_sections(instruction)
+    want_beneficiary = instruction_asks_for_beneficiary_sections(instruction)
+    if want_address or want_beneficiary:
+        kb_snapshot = await fetch_live_kb()
+        updated_form = form
+        kb_warnings: list[str] = []
+        level = "kb_bundle"
+        if want_address:
+            bundle_key = address_bundle_key_from_kb(kb_snapshot)
+            if not bundle_key:
+                return EditResult(
+                    status=EditStatus.FAILED,
+                    errors=[
+                        "Permanent/correspondence address sections come from the "
+                        "Knowledge Base. Publish policy.address_permanent_correspondence "
+                        "(with payload.bundleKey) and bundle.address_permanent_correspondence, "
+                        "then try again."
+                    ],
+                    context_level="kb_address_bundle",
+                )
+            updated_form, addr_warnings = apply_bundle(
+                updated_form,
+                kb_snapshot,
+                bundle_key,
+                only_section_ids=requested_address_section_ids(instruction),
+            )
+            kb_warnings.extend(addr_warnings)
+            level = "kb_address_bundle"
+            logger.info(
+                "edit_flow: inserted address sections from KB bundle %s (0 LLM tokens)",
+                bundle_key,
+            )
+        if want_beneficiary:
+            bundle_key = beneficiary_bundle_key_from_kb(kb_snapshot)
+            if not bundle_key:
+                return EditResult(
+                    status=EditStatus.FAILED,
+                    errors=[
+                        "Applicant / Beneficiary Details come from the Knowledge Base. "
+                        "Publish policy.beneficiary_details (with payload.bundleKey) "
+                        "and bundle.beneficiary_details, then try again."
+                    ],
+                    context_level="kb_beneficiary_bundle",
+                )
+            updated_form, ben_warnings = apply_bundle(
+                updated_form,
+                kb_snapshot,
+                bundle_key,
+                only_section_ids=requested_beneficiary_section_ids(instruction),
+            )
+            kb_warnings.extend(ben_warnings)
+            level = (
+                "kb_address_beneficiary_bundle"
+                if want_address
+                else "kb_beneficiary_bundle"
+            )
+            logger.info(
+                "edit_flow: inserted beneficiary sections from KB bundle %s (0 LLM tokens)",
+                bundle_key,
+            )
+        missing = [
+            w
+            for w in kb_warnings
+            if "not in the published knowledge base" in w or "has no payload" in w
+        ]
+        if missing:
+            return EditResult(
+                status=EditStatus.FAILED,
+                errors=missing,
+                context_level=level,
+            )
+        return _finalize(
+            form,
+            updated_form,
+            kb_warnings,
+            level,
+            kb_snapshot=kb_snapshot,
+        )
 
     # --- 1. Context selection (deterministic) -----------------------------
     if target_field_ids:

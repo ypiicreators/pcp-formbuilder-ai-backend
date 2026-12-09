@@ -79,13 +79,32 @@ def _validate_recommendation_payload(payload: dict[str, Any]) -> list[str]:
 
 
 def _validate_bundle_payload(payload: dict[str, Any]) -> list[str]:
+    sections = payload.get("sections")
     fields = payload.get("fields")
+    if isinstance(sections, list) and sections:
+        errors: list[str] = []
+        for i, sec in enumerate(sections):
+            if not isinstance(sec, dict):
+                errors.append(f"sections[{i}] must be an object")
+                continue
+            if not (isinstance(sec.get("id"), str) and sec["id"].strip()):
+                errors.append(f'sections[{i}] needs "id"')
+            raw_fields = sec.get("fields")
+            if not isinstance(raw_fields, list) or not raw_fields:
+                errors.append(f'sections[{i}] needs a non-empty "fields" array')
+                continue
+            errors.extend(_validate_bundle_fields(raw_fields, f"sections[{i}].fields"))
+        return errors
     if not isinstance(fields, list) or not fields:
-        return ['Bundle needs a non-empty "fields" array']
+        return ['Bundle needs a non-empty "sections" or "fields" array']
+    return _validate_bundle_fields(fields, "fields")
+
+
+def _validate_bundle_fields(fields: list, prefix: str) -> list[str]:
     errors: list[str] = []
     for i, field in enumerate(fields):
         if not isinstance(field, dict):
-            errors.append(f"fields[{i}] must be an object")
+            errors.append(f"{prefix}[{i}] must be an object")
             continue
         has_id = isinstance(field.get("id"), str) and field["id"].strip()
         has_ref = any(
@@ -93,7 +112,7 @@ def _validate_bundle_payload(payload: dict[str, Any]) -> list[str]:
             for k in ("ref", "$ref")
         )
         if not has_id and not has_ref:
-            errors.append(f'fields[{i}] needs "id" or "ref" (a template key)')
+            errors.append(f'{prefix}[{i}] needs "id" or "ref" (a template key)')
     return errors
 
 

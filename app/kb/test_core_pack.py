@@ -31,6 +31,86 @@ def test_every_policy_has_keywords_so_it_is_not_always_injected():
         assert p.appliesTo.keywords, p.key
 
 
+def test_address_policy_uses_reference_json_field_ids_in_order():
+    policy = next(p for p in POLICIES if p.key == "policy.address_permanent_correspondence")
+    body = policy.body
+    permanent = [
+        "permanent_address",
+        "permanent_address_pa",
+        "permanent_address_2",
+        "permanent_address_pa_2",
+        "state",
+        "district",
+        "tehsil",
+        "tehsil_text",
+        "tehsil_text_pa",
+        "region_type",
+        "ward",
+        "village",
+        "village_text",
+        "village_text_pa",
+        "pin_code",
+    ]
+    correspondence = [
+        "same_as_permanent",
+        "correspondance_address",
+        "correspondance_address_pa",
+        "correspondance_address_2",
+        "correspondance_address_pa_2",
+        "correspondance_state",
+        "correspondance_district",
+        "correspondance_tehsil",
+        "correspondance_region_type",
+        "correspondance_ward",
+        "correspondance_village",
+        "correspondance_pin_code",
+        "correspondence_since_when_residing",
+        "nearest_police_station_permanent",
+    ]
+    for fid in permanent + correspondence:
+        assert fid in body, fid
+    perm_pos = body.index("SECTION permanent_address_location_details")
+    corr_pos = body.index("SECTION correspondance_address")
+    assert perm_pos < corr_pos
+    assert body.index("1. same_as_permanent") < body.index("2. correspondance_address")
+    assert body.index("15. pin_code") < corr_pos
+    assert "cor_state" not in body
+
+
+def test_beneficiary_policy_uses_reference_json_field_ids_in_order():
+    policy = next(p for p in POLICIES if p.key == "policy.beneficiary_details")
+    body = policy.body
+    ids = [
+        "beneficiary_aadhaar_ekyc",
+        "beneficiary_salutation",
+        "applicant_name",
+        "applicant_name_pa",
+        "father_husband_name",
+        "father_husband_name_pa",
+        "mother_name",
+        "mother_name_pa",
+        "gender",
+        "date_of_birth",
+        "age",
+        "marital_status",
+        "spouse_name",
+        "spouse_name_pa",
+        "beneficiary_photo",
+        "beneficiary_name",
+        "beneficiary_name_pa",
+    ]
+    for fid in ids:
+        assert fid in body, fid
+    assert body.index("SECTION beneficiary_ekyc") < body.index(
+        "SECTION applicant_details"
+    )
+    assert body.index("1. beneficiary_salutation") < body.index("2. applicant_name")
+    assert body.index("8. gender") < body.index("9. date_of_birth")
+    assert "8. gender" in body
+    assert "9. date_of_birth" in body
+    assert "4. father_husband_name" in body
+
+
 def _sel(fid, label):
     return {"id": fid, "type": "select", "label": {"en": label}}
 

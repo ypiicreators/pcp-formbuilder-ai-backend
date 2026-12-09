@@ -10,6 +10,7 @@ from app.core.doc_spec_parser import (
     parse_field_spec_document,
     parse_numbered_field_spec,
     spec_from_object,
+    union_field_specs,
 )
 
 
@@ -312,3 +313,43 @@ def test_parse_user_docx_when_present():
     assert spec is not None
     assert len(spec) == 11
     assert sum(len(s.fields) for s in spec) >= 50
+
+
+def test_union_field_specs_keeps_document_and_appends_extras():
+    document = spec_from_object(
+        {
+            "serviceName": "Affidavit",
+            "sections": [
+                {
+                    "title": "Service Details",
+                    "fields": [["Service Type", "select", ""]],
+                },
+                {
+                    "title": "Affidavit Details",
+                    "fields": [["Deponent Name", "text", ""]],
+                },
+            ],
+        }
+    )
+    extras = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "Beneficiary's eKYC",
+                    "fields": [["Do you want eKYC?", "radio", ""]],
+                },
+                {
+                    "title": "Affidavit Details",
+                    "fields": [["Deponent Name", "text", ""], ["Place", "text", ""]],
+                },
+            ]
+        }
+    )
+    merged = union_field_specs(document, extras)
+    assert [s.title for s in merged.sections] == [
+        "Service Details",
+        "Affidavit Details",
+        "Beneficiary's eKYC",
+    ]
+    affidavit = merged.sections[1]
+    assert [f.name for f in affidavit.fields] == ["Deponent Name", "Place"]

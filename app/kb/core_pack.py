@@ -16,6 +16,14 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from app.kb.address_blocks import (
+    correspondence_address_section,
+    permanent_address_section,
+)
+from app.kb.beneficiary_blocks import (
+    beneficiary_details_section,
+    beneficiary_ekyc_section,
+)
 from app.kb.schemas import KbAppliesTo, KbCreateInput, KbKind
 
 _GEO_URL = "api/um/GeoUnit/GetGeoUnitDList"
@@ -121,23 +129,82 @@ fields entirely. Hidden branch values must not be submitted.
         ],
     ),
     _entry(
+        "policy.beneficiary_details",
+        KbKind.policy,
+        "Applicant / Beneficiary Details",
+        """
+Use these ids, types, and this exact field order. Do not invent beneficiary_gender,
+beneficiary_dob, beneficiary_age, or father_name. Hidden concatenate fields keep
+ids beneficiary_name / beneficiary_name_pa (they copy applicant_name / _pa).
+
+SECTION beneficiary_ekyc
+title: Applicant’s eKYC (Recommended for faster processing)
+Add this section only when the admin asks for eKYC.
+1. beneficiary_aadhaar_ekyc (type beneficiary_aadhaar_ekyc) — Applicant Aadhaar eKYC.
+
+SECTION applicant_details
+title: Applicant / Beneficiary Details
+Fields in order:
+1. beneficiary_salutation (select) — Applicant Title, required.
+   Config GetConfigtDList RefType SalutationMeta. autofillFromProfile SalutationMeta.
+2. applicant_name (text, English) — required, maxLength 50, letters+spaces.
+   transliterationField applicant_name_pa. eKYC Name. lockAfterAutoFill.
+   autofillFromProfile Name.en.
+3. applicant_name_pa (text, Punjabi) — required, Gurmukhi only.
+4. father_husband_name (text, English) — Father / Husband Name.
+   transliterationField father_husband_name_pa. autofillFromProfile FatherName.en.
+5. father_husband_name_pa (text, Punjabi).
+6. mother_name (text, English) — transliterationField mother_name_pa.
+   autofillFromProfile MotherName.en.
+7. mother_name_pa (text, Punjabi).
+8. gender (select) — required. dependsOn beneficiary_salutation.
+   GetRelationMappingList RefType Gender, SalutationId = beneficiary_salutation.
+   eKYC Gender. autofillFromProfile Gender.
+9. date_of_birth (date) — required, maxDate today, format DD/MM/YYYY.
+   eKYC DOB, lockAfterAutoFill. autofillFromProfile Dob.
+10. age (calculated, readonly) — formula calculateAge(date_of_birth). Not typed.
+11. marital_status (select) — required. dependsOn gender.
+    GetRelationMappingList RefType MaritalStatus, GenderId = gender,
+    SalutationId = beneficiary_salutation,
+    RelationId = relation_with_beneficiary. autofillFromProfile MaritalStatus.
+12. spouse_name (text, English) — visibleWhen marital_status = ["82"],
+    dependsOn marital_status, clearOnHide. transliterationField spouse_name_pa.
+13. spouse_name_pa (text, Punjabi) — same visibility as spouse_name.
+14. beneficiary_photo (live_capture) — required, jpg/jpeg/png, max 3MB,
+    minResolution 200x200.
+15. beneficiary_name (concatenate, hidden, readonly) — concatenateFields
+    [applicant_name].
+16. beneficiary_name_pa (concatenate, hidden, readonly) — concatenateFields
+    [applicant_name_pa].
+
+On edit, insert the published bundle named in this policy's payload.bundleKey
+(bundle.beneficiary_details). Do not invent a different layout.
+""",
+        [
+            "beneficiary details",
+            "applicant details",
+            "beneficiary",
+            "salutation",
+            "applicant name",
+            "father husband",
+            "date of birth",
+            "marital",
+            "spouse",
+        ],
+        payload={"bundleKey": "bundle.beneficiary_details"},
+    ),
+    _entry(
         "policy.beneficiary_family_details",
         KbKind.policy,
         "Beneficiary and family details",
         """
-Beneficiary identity (when the form has a beneficiary):
-- beneficiary_salutation -> beneficiary_gender -> marital_status, in that dependency
-  order (each narrows the next via the relation-mapping / config reference lists).
-- beneficiary_name + beneficiary_name_pa, beneficiary_dob, beneficiary_age
-  (age derived from the DOB, not typed).
-- spouse_name (+ _pa) is conditional: visibleWhen marital_status is a married value;
-  never always visible.
-Family: father_name/_pa and mother_name/_pa, each English field with a Punjabi twin
-by transliteration. Guardian fields exist only when the beneficiary can be a minor
-(visibleWhen beneficiary_is_minor = YES; must be empty for adults).
-Relation must be consistent with salutation/gender (e.g. "Father" cannot carry a
-female salutation) - add a cross-field rule if the service needs it.
-Option values for these lists come from the reference APIs; do not hardcode them.
+Same field ids as policy.beneficiary_details (reference form JSON). Use:
+beneficiary_salutation, applicant_name/_pa, father_husband_name/_pa,
+mother_name/_pa, gender (not beneficiary_gender), date_of_birth (not
+beneficiary_dob), age (calculated from date_of_birth, not beneficiary_age),
+marital_status, spouse_name/_pa visibleWhen marital_status = ["82"],
+beneficiary_photo, hidden concatenate beneficiary_name/_pa from applicant_name/_pa.
+Do not use father_name; the JSON id is father_husband_name.
 """,
         [
             "dob",
@@ -157,30 +224,85 @@ Option values for these lists come from the reference APIs; do not hardcode them
         KbKind.policy,
         "Permanent and correspondence addresses",
         """
-Two separate address groups; never merge them.
-Permanent: permanent_address (line 1, required), permanent_address_2 (line 2,
-optional), each with a Punjabi twin (_pa) by transliteration, then region_type,
-state, district, tehsil, village or ward (see the geography policy), pin_code.
-Correspondence uses the cor_ prefix: correspondence_address_1/_2, cor_state,
-cor_district, cor_tehsil, cor_region, cor_village, cor_ward, cor_pin_code, plus a
-YES/NO same_as_permanent_address control.
-- Same-as = YES: copy ALL address, geography and PIN fields together (one logical
-  group) and hide or lock the cor_* group; NO: cor_* fields are required and empty.
-- Line 1 must differ from line 2 (crossFieldValidators: line1 == line2 -> error).
-- PIN code: 6 digits, first digit not 0 (use the std.pincode template).
-- Outside Punjab (state is not Punjab, id 242) show free-text town/village instead
-  of the Punjab dropdowns.
-Only ask for a correspondence address if the service needs one.
+Two separate sections; never merge them or replace this block with a single
+applicant_address field. Use these ids, types, and this exact field order.
+Do not use the old cor_ field-id prefix.
+
+SECTION permanent_address_location_details
+title: Permanent Address & Location Details
+Fields in order:
+1. permanent_address (textarea, English) — Address Line 1, required. minLength 5,
+   maxLength 200. transliterationField permanent_address_pa. eKYC House+Street.
+   autofillFromProfile AadhaarAddress.en.
+2. permanent_address_pa (textarea, Punjabi) — Address Line 1 Punjabi, required.
+3. permanent_address_2 (textarea, English) — Address Line 2, optional.
+   transliterationField permanent_address_pa_2. eKYC Landmark+Location+Vtc.
+4. permanent_address_pa_2 (textarea, Punjabi) — Address Line 2 Punjabi.
+5. state (select) — required. GeoUnit API. autofillFromProfile StateMeta.
+6. district (select) — required. dependsOn state. GeoUnit ParentId = state.
+7. tehsil (select) — required. visibleWhen state = [242] (Punjab). dependsOn district.
+8. tehsil_text (text, English) — required. visibleWhen state is not 242.
+   transliterationField tehsil_text_pa.
+9. tehsil_text_pa (text, Punjabi) — required. visibleWhen state is not 242.
+10. region_type (radio) — required. Static options Urban / Rural (string values
+    "Urban" and "Rural", not 1/2).
+11. ward (text) — Ward Number, required. visibleWhen region_type = ["Urban"].
+12. village (select) — required. visibleWhen region_type = ["Rural"] AND
+    state = [242]. dependsOn tehsil. GeoUnit village list.
+13. village_text (text, English) — visibleWhen Rural AND state is not 242.
+    transliterationField village_text_pa.
+14. village_text_pa (text, Punjabi) — same visibility as village_text.
+15. pin_code (pincode) — required, 6 digits, first digit not 0.
+    eKYC Pincode. autofillFromProfile PinCode.
+
+SECTION correspondance_address
+title: Correspondence Address
+Use the correspondance_ spelling (a, not e) for these ids.
+Fields in order:
+1. same_as_permanent (radio) — "Same as permanent address?", required, YES/NO.
+2. correspondance_address (textarea, English) — Address Line 1. autoFillWhen
+   same_as_permanent = YES from permanent_address (lock true).
+3. correspondance_address_pa (textarea, Punjabi) — copy from permanent_address_pa.
+4. correspondance_address_2 (textarea, English) — copy from permanent_address_2.
+5. correspondance_address_pa_2 (textarea, Punjabi) — copy from permanent_address_pa_2.
+6. correspondance_state (select) — State. copy from state.
+7. correspondance_district (select) — dependsOn correspondance_state.
+   copy from district.
+8. correspondance_tehsil (select) — dependsOn correspondance_district.
+   copy from tehsil.
+9. correspondance_region_type (radio) — Urban / Rural strings. copy from region_type.
+10. correspondance_ward (text) — visibleWhen correspondance_region_type = ["Urban"].
+    copy from ward.
+11. correspondance_village (select) — visibleWhen correspondance_region_type =
+    ["Rural"]. dependsOn correspondance_tehsil. copy from village.
+12. correspondance_pin_code (pincode) — copy from pin_code.
+13. correspondence_since_when_residing (date) — Since when residing at present
+    address, required, maxDate today, format DD/MM/YYYY. Do not auto-copy.
+14. nearest_police_station_permanent (select) — Nearest Police Station, required.
+    GeoUnit GetPoliceStationDList, ParentId correspondance_district,
+    dependsOn correspondance_district. Do not auto-copy.
+
+Same-as = YES: autoFillWhen copies the mapped permanent field onto every
+correspondance_* address/geo/PIN field and lock true. Same-as = NO: those fields
+are required and empty (except correspondence_since_when_residing and
+nearest_police_station_permanent, which always show).
+Line 1 must differ from line 2 (cross-field).
+Only add the correspondence section when the service / admin asks for it.
+On edit, insert the published bundle named in this policy's payload.bundleKey
+(bundle.address_permanent_correspondence). Do not invent a different layout.
 """,
         [
             "address",
             "permanent",
             "correspondence",
+            "correspondance",
             "residence",
             "pin code",
             "pincode",
             "same as",
+            "same as permanent",
         ],
+        payload={"bundleKey": "bundle.address_permanent_correspondence"},
     ),
     _entry(
         "policy.geography_urban_rural",
@@ -668,11 +790,56 @@ member and relation fields). No leaves the form unchanged.
 ]
 
 
-CORE_PACK: list[KbCreateInput] = POLICIES + APIS + TEMPLATES + FOLLOW_UPS
+BUNDLES: list[KbCreateInput] = [
+    _entry(
+        "bundle.beneficiary_details",
+        KbKind.bundle,
+        "Applicant / Beneficiary Details sections",
+        "Inserts beneficiary eKYC and Applicant / Beneficiary Details using the "
+        "field ids listed in policy.beneficiary_details.",
+        ["beneficiary details", "applicant details", "beneficiary ekyc"],
+        payload={
+            "sections": [
+                beneficiary_ekyc_section(),
+                beneficiary_details_section(),
+            ]
+        },
+    ),
+    _entry(
+        "bundle.address_permanent_correspondence",
+        KbKind.bundle,
+        "Permanent and correspondence address sections",
+        "Inserts the two canonical address sections (permanent + correspondence) "
+        "using the field ids listed in policy.address_permanent_correspondence. "
+        "Publish this bundle with that policy so Assist can add the sections "
+        "from the Knowledge Base instead of inventing fields.",
+        ["permanent address", "correspondence address", "correspondance"],
+        payload={
+            "sections": [
+                permanent_address_section(),
+                correspondence_address_section(),
+            ]
+        },
+    ),
+]
+
+
+CORE_PACK: list[KbCreateInput] = POLICIES + APIS + TEMPLATES + FOLLOW_UPS + BUNDLES
 
 MARITAL_STATUS_API_KEY = "ref.marital_status_api"
 
 #: Entries the applying-for-yourself follow-up needs live in Assist.
+
+ADDRESS_SECTION_KEYS: list[str] = [
+    "policy.address_permanent_correspondence",
+    "bundle.address_permanent_correspondence",
+]
+
+BENEFICIARY_SECTION_KEYS: list[str] = [
+    "policy.beneficiary_details",
+    "policy.beneficiary_family_details",
+    "bundle.beneficiary_details",
+]
 
 FOLLOWUP_TEST_KEYS: list[str] = [
     "std.applying_for_yourself",
@@ -791,6 +958,34 @@ def main() -> None:
                 note=(
                     "Publish applying-for-yourself follow-up and field "
                     "templates for Assist testing."
+                ),
+            )
+        )
+        for label, items in out.items():
+            print(f"{label} ({len(items)}):", *items, sep="\n  " if items else " ")
+        return
+
+    if "--publish-beneficiary-details" in sys.argv:
+        out = asyncio.run(
+            upsert_and_publish_keys(
+                BENEFICIARY_SECTION_KEYS,
+                note=(
+                    "Publish applicant/beneficiary details policy and "
+                    "insert bundle for Assist testing."
+                ),
+            )
+        )
+        for label, items in out.items():
+            print(f"{label} ({len(items)}):", *items, sep="\n  " if items else " ")
+        return
+
+    if "--publish-address-sections" in sys.argv:
+        out = asyncio.run(
+            upsert_and_publish_keys(
+                ADDRESS_SECTION_KEYS,
+                note=(
+                    "Publish permanent/correspondence address policy and "
+                    "insert bundle for Assist testing."
                 ),
             )
         )

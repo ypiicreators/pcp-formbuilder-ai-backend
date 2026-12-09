@@ -779,3 +779,72 @@ def spec_summary_for_prompt(sections: list[SpecSection]) -> str:
     for s in sections:
         lines.append(f"  {s.number}. {s.title} ({len(s.fields)} field row(s))")
     return "\n".join(lines)
+
+
+def _norm_spec_key(value: str) -> str:
+    return re.sub(r"\s+", " ", (value or "").strip().lower())
+
+
+def compact_spec_json(parsed: ParsedFieldSpec) -> dict[str, Any]:
+    """Small JSON the spec-delta model can rewrite."""
+    return {
+        "serviceName": parsed.service_name,
+        "sections": [
+            {
+                "title": sec.title,
+                "fields": [
+                    [fld.name, fld.field_type, fld.dependency or ""]
+                    for fld in sec.fields
+                ],
+            }
+            for sec in parsed.sections
+        ],
+    }
+
+
+def union_field_specs(
+    base: ParsedFieldSpec | None,
+    extra: ParsedFieldSpec | None,
+) -> ParsedFieldSpec | None:
+    """
+    Combine two specs: keep every base section/field, then append extra
+    sections and extra fields that are not already present.
+    """
+    if extra is None:
+        return base
+    if base is None:
+        return extra
+    by_title: dict[str, SpecSection] = {}
+    order: list[str] = []
+    for sec in list(base.sections) + list(extra.sections):
+        key = _norm_spec_key(sec.title)
+        if key not in by_title:
+            by_title[key] = SpecSection(
+                number=len(order) + 1,
+                title=sec.title,
+                fields=list(sec.fields),
+            )
+            order.append(key)
+            continue
+        existing = by_title[key]
+        names = {_norm_spec_key(f.name) for f in existing.fields}
+        merged = list(existing.fields)
+        for fld in sec.fields:
+            n = _norm_spec_key(fld.name)
+            if n not in names:
+                merged.append(fld)
+                names.add(n)
+        by_title[key] = SpecSection(
+            number=existing.number, title=existing.title, fields=merged
+        )
+    sections = [by_title[k] for k in order]
+    extras = [
+        v
+        for v in extra.cross_field_validators
+        if v not in base.cross_field_validators
+    ]
+    return ParsedFieldSpec(
+        sections=sections,
+        service_name=base.service_name or extra.service_name,
+        cross_field_validators=list(base.cross_field_validators) + extras,
+    )

@@ -1201,6 +1201,13 @@ def _resolve_section_id(
             return sec.get("id")
     if allow_only_section and len(sections) == 1:
         only = sections[0].get("id")
+        # Do not dump a new Permanent/Correspondence section into the only
+        # existing section (e.g. Basic Details).
+        if any(
+            token in req_id
+            for token in ("permanent", "correspond", "beneficiary", "ekyc")
+        ):
+            return None
         if isinstance(only, str) and only:
             return only
     return None
