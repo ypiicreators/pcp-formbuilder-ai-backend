@@ -53,10 +53,10 @@ def get_provider() -> LLMProvider:
 
 @lru_cache
 def get_fast_provider() -> LLMProvider:
-    """Return a faster/cheaper provider for simple edits & spec extraction.
+    """Return a faster/cheaper provider for simple edits, small generate, and spec extract.
 
-    When ANTHROPIC_FAST_MODEL is unset (or matches ANTHROPIC_MODEL), reuses
-    `get_provider()` so there is zero configuration overhead.
+    Default ANTHROPIC_FAST_MODEL is Haiku so those paths stay off Sonnet.
+    Empty or same as ANTHROPIC_MODEL reuses `get_provider()`.
     """
     settings = get_settings()
     fast_model = (settings.anthropic_fast_model or "").strip()

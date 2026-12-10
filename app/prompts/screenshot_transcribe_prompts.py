@@ -63,3 +63,60 @@ def build_screenshot_transcribe_user_prompt(
         "Transcribe every form field, dropdown option list, and conditional "
         "field you can see."
     )
+
+
+SCREENSHOT_SPEC_SYSTEM = """\
+You extract a FIELD SPEC from screenshots of a citizen application form.
+You do NOT generate a Form Builder form. You only list sections and fields.
+
+Output ONE compact JSON object, no markdown, no extra keys:
+{"serviceName":null,"sections":[{"title":"exact title","fields":[["exact name","text",""]]}]}
+
+Each field is ["name","type","dependency"]. Types: text, select, radio, file,
+date, phone, email, textarea, checkbox, pincode, live_capture.
+dependency is "" when the field is always shown. When a screenshot shows a
+field only for a dropdown value, copy that rule, e.g.
+["Challan No.","text","Visible when Payment Mode is Challan"].
+
+Rules:
+- Screenshot 1 is usually the full form. Use on-screen section headings
+  (Service Details, Payment Details, Affidavit Details).
+- Later screenshots are often ONE dropdown opened, or extra fields for one
+  payment/mode. They are NOT new sections. Put extra fields in the section
+  they belong to. Merge scrolled lists into ONE option field, not three.
+- Names verbatim. Dropdown=select, Textbox=text, Calendar=date, photo box=
+  live_capture.
+- Ignore window chrome, Submit/buttons, red highlight boxes, SAMPLE values.
+- Do not invent Applicant Details / Documents / Declaration unless those
+  headings appear on screen.
+- Keep JSON tiny. Close all brackets.
+"""
+
+
+def build_screenshot_spec_user_prompt(
+    captions: str,
+    *,
+    batch_index: int = 1,
+    batch_count: int = 1,
+    image_start: int = 1,
+    image_count: int = 0,
+) -> str:
+    caption_block = (captions or "").strip()
+    captions_part = (
+        f"Word-file captions in reading order:\n{caption_block}\n\n"
+        if caption_block
+        else "No captions were extracted from the Word file.\n\n"
+    )
+    batch_part = ""
+    if batch_count > 1:
+        batch_part = (
+            f"This is image batch {batch_index} of {batch_count}. "
+            f"Images are numbered from {image_start} to "
+            f"{image_start + image_count - 1}. Continue the same spec: "
+            "same section titles, extra fields only.\n\n"
+        )
+    return (
+        f"{captions_part}{batch_part}"
+        f"{image_count} screenshot image(s) are attached in document order. "
+        "Return the field SPEC JSON for every fillable control you can see."
+    )

@@ -12,10 +12,12 @@ JSON mode, retry) live here, hidden behind the LLMProvider interface.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import httpx
 
 from app.providers.base import Attachment, LLMError, LLMProvider
+from app.usage.context import record_llm_usage
 
 
 class AzureOpenAIProvider(LLMProvider):
@@ -84,7 +86,16 @@ class AzureOpenAIProvider(LLMProvider):
 
         headers = {"api-key": self._api_key, "Content-Type": "application/json"}
 
+        started = time.monotonic()
         raw = await self._post_with_retry(payload, headers)
+        usage = raw.get("usage") or {} if isinstance(raw, dict) else {}
+        record_llm_usage(
+            model=self._deployment,
+            input_tokens=int(usage.get("prompt_tokens") or 0),
+            output_tokens=int(usage.get("completion_tokens") or 0),
+            latency_ms=int((time.monotonic() - started) * 1000),
+            streamed=False,
+        )
         content = self._extract_content(raw)
         # Normalise to clean JSON text for the validation layer.
         return self.strip_code_fences(content)

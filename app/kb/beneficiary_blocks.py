@@ -5,11 +5,18 @@ eKYC is a separate section and is inserted only when the prompt names eKYC.
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any
 
 EKYC_SECTION_ID = "beneficiary_ekyc"
 DETAILS_SECTION_ID = "applicant_details"
+NAME_PAIR_SECTION_ID = "applicant_name_section"
+
+_NAME_PAIR_RE = re.compile(
+    r"\b(applicant\s+name|full\s+name|name\s+in\s+english|name\s+english)\b",
+    re.IGNORECASE,
+)
 BENEFICIARY_POLICY_KEY = "policy.beneficiary_details"
 BENEFICIARY_BUNDLE_KEY = "bundle.beneficiary_details"
 
@@ -136,6 +143,29 @@ def beneficiary_ekyc_section() -> dict[str, Any]:
             }
         ],
     }
+
+
+def applicant_name_pair_section() -> dict[str, Any]:
+    """KB Applicant Name (English) + Punjabi with transliteration on English."""
+    details = beneficiary_details_section()
+    fields = [
+        copy.deepcopy(f)
+        for f in details.get("fields") or []
+        if isinstance(f, dict) and f.get("id") in {"applicant_name", "applicant_name_pa"}
+    ]
+    return {
+        "id": NAME_PAIR_SECTION_ID,
+        "title": _lab("Applicant Name", "ਬਿਨੈਕਾਰ ਦਾ ਨਾਮ"),
+        "fields": fields,
+    }
+
+
+def requested_applicant_name_pair(instruction: str | None) -> bool:
+    """True when the prompt asks for the name EN/PA pair, not full applicant details."""
+    text = (instruction or "").strip()
+    if not text or requested_beneficiary_section_ids(text):
+        return False
+    return bool(_NAME_PAIR_RE.search(text))
 
 
 def beneficiary_details_section() -> dict[str, Any]:

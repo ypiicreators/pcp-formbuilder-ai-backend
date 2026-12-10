@@ -1,6 +1,8 @@
 """
-Parse -> skeleton -> one slim enrich call (fast, low tokens). Falls back to
-section-by-section generation if enrich fails completeness or validation.
+Parse -> skeleton -> one slim enrich call (fast, low tokens).
+
+If enrich/repair still fails, return errors by default (valid JSON only).
+Section-by-section LLM fallback is opt-in via DOC_SPEC_SECTION_FALLBACK.
 """
 
 from __future__ import annotations
@@ -43,6 +45,12 @@ from app.orchestration.progress import creating_section, event as progress_event
 from app.providers.base import LLMError, LLMProvider
 
 logger = logging.getLogger("app.orchestration.spec_enrich_flow")
+
+_SECTION_FALLBACK_HINT = (
+    "Section-by-section generation is off to control token cost. "
+    "Use a numbered field-spec table and try again, or set "
+    "DOC_SPEC_SECTION_FALLBACK=true."
+)
 
 Finalize = Callable[
     [dict[str, Any] | None, list[str], dict[str, Any] | None], GenerateResult
@@ -113,7 +121,7 @@ async def run_spec_enrich_flow(
             user_prompt=user,
         )
     if not ok or enriched is None:
-        return await _fallback_section_flow(
+        return await _after_enrich_failure(
             sections,
             provider,
             instruction,
@@ -121,6 +129,7 @@ async def run_spec_enrich_flow(
             base_form,
             max_repair_attempts,
             reason="enrich call failed",
+            errors=None,
             kb=kb,
         )
 
@@ -155,7 +164,7 @@ async def run_spec_enrich_flow(
         )
         return finalize(outcome.form, warnings, base_form)
 
-    return await _fallback_section_flow(
+    return await _after_enrich_failure(
         sections,
         provider,
         instruction,
@@ -163,6 +172,7 @@ async def run_spec_enrich_flow(
         base_form,
         max_repair_attempts,
         reason="; ".join(outcome.errors[:3]) if outcome.errors else "validation failed",
+        errors=outcome.errors,
         kb=kb,
     )
 
@@ -329,9 +339,8 @@ async def run_spec_enrich_flow_stream(
             user_prompt=user,
         )
     if enriched is None:
-        # A streamed attempt that failed is not retried as a second full call (each
-        # attempt can run for minutes); go straight to the section-by-section path.
-        async for ev in _fallback_section_stream(
+        # A streamed attempt that failed is not retried as a second full enrich.
+        async for ev in _after_enrich_failure_stream(
             sections,
             provider,
             instruction,
@@ -339,6 +348,7 @@ async def run_spec_enrich_flow_stream(
             base_form,
             max_repair_attempts,
             "enrich failed",
+            errors=None,
             kb=kb,
         ):
             yield ev
@@ -379,11 +389,7 @@ async def run_spec_enrich_flow_stream(
             yield ("done", finalized.form or {})
         return
 
-    yield progress_event(
-        "fallback",
-        "Building the form section by section…",
-    )
-    async for ev in _fallback_section_stream(
+    async for ev in _after_enrich_failure_stream(
         sections,
         provider,
         instruction,
@@ -391,6 +397,7 @@ async def run_spec_enrich_flow_stream(
         base_form,
         max_repair_attempts,
         "; ".join(outcome.errors[:2]) if outcome.errors else "validation",
+        errors=outcome.errors,
         kb=kb,
     ):
         yield ev
@@ -602,6 +609,74 @@ async def _repair_full_form(
             st["result"] = f"still invalid ({len(last_errors)} errors)"
     logger.warning("spec_enrich: repair exhausted; last errors: %s", " | ".join(last_errors[:3])[:500])
     return None
+
+
+def _no_fallback_result(
+    reason: str, errors: list[str] | None
+) -> GenerateResult:
+    msgs = [e for e in (errors or []) if e]
+    if not msgs:
+        msgs = [f"Could not complete the form from this document ({reason})."]
+    if _SECTION_FALLBACK_HINT not in msgs:
+        msgs.append(_SECTION_FALLBACK_HINT)
+    logger.warning("spec_enrich: giving up without section fallback (%s)", reason)
+    return GenerateResult(status=GenerateStatus.FAILED, errors=msgs)
+
+
+async def _after_enrich_failure(
+    sections: list[SpecSection],
+    provider: LLMProvider,
+    instruction: str | None,
+    finalize: Finalize,
+    base_form: dict[str, Any] | None,
+    max_repair_attempts: int,
+    reason: str,
+    errors: list[str] | None,
+    kb: KbPromptContext | None = None,
+) -> GenerateResult:
+    if get_settings().doc_spec_section_fallback:
+        return await _fallback_section_flow(
+            sections,
+            provider,
+            instruction,
+            finalize,
+            base_form,
+            max_repair_attempts,
+            reason,
+            kb=kb,
+        )
+    return _no_fallback_result(reason, errors)
+
+
+async def _after_enrich_failure_stream(
+    sections: list[SpecSection],
+    provider: LLMProvider,
+    instruction: str | None,
+    finalize: Finalize,
+    base_form: dict[str, Any] | None,
+    max_repair_attempts: int,
+    reason: str,
+    errors: list[str] | None,
+    kb: KbPromptContext | None = None,
+) -> AsyncIterator[tuple[str, Any]]:
+    if get_settings().doc_spec_section_fallback:
+        yield progress_event(
+            "fallback",
+            "Building the form section by section…",
+        )
+        async for event in _fallback_section_stream(
+            sections,
+            provider,
+            instruction,
+            finalize,
+            base_form,
+            max_repair_attempts,
+            reason,
+            kb=kb,
+        ):
+            yield event
+        return
+    yield ("error", _no_fallback_result(reason, errors).errors)
 
 
 async def _fallback_section_flow(

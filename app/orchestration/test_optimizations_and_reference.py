@@ -569,3 +569,25 @@ def test_doc_plus_sections_uses_kb_bundles_and_keeps_document_upload_delta():
         DETAILS_SECTION_ID,
     ]
     assert any("Knowledge Base bundle" in w for w in warnings)
+
+
+def test_same_request_spec_delta_llm_skipped_by_default(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        document_flow,
+        "get_settings",
+        lambda: SimpleNamespace(doc_spec_llm_delta_on_upload=False),
+    )
+
+    async def boom(*_a, **_k):
+        raise AssertionError("spec_delta LLM must not run on the same upload")
+
+    monkeypatch.setattr(document_flow, "_apply_spec_delta_traced", boom)
+    spec = object()
+    out = asyncio.run(
+        document_flow._maybe_apply_spec_delta(
+            spec, "add a new section called Bank details", None
+        )
+    )
+    assert out is spec

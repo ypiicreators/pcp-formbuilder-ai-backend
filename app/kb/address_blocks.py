@@ -12,7 +12,7 @@ from typing import Any
 
 _ADD_ADDRESS_SECTIONS_RE = re.compile(
     r"\b(add|create|insert|new|include|build)\b[\s\S]{0,160}\b"
-    r"(?:section|sections|permanent|correspondence|correspondance|address(?:es)?)\b",
+    r"(?:permanent|correspondence|correspondance|address(?:es)?)\b",
     re.IGNORECASE,
 )
 _GENERIC_ADDRESS_BLOCK_RE = re.compile(

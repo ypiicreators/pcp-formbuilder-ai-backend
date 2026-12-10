@@ -22,8 +22,9 @@ import asyncio
 import json as _json
 import logging
 import time
+from typing import Annotated
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
 from app.config import get_settings
@@ -70,6 +71,7 @@ from app.orchestration.workflow_generate_flow import (
 )
 from app.providers.base import LLMError
 from app.providers.factory import get_fast_provider, get_provider
+from app.usage.context import track_request
 
 logger = logging.getLogger("app.api.routes")
 
@@ -106,7 +108,10 @@ async def health() -> HealthResponse:
     responses={422: {"model": ErrorResponse}},
     tags=["form-ai"],
 )
-async def assist(req: AssistRequest) -> GenerateOutcome:
+async def assist(
+    req: AssistRequest,
+    x_ai_session_id: Annotated[str | None, Header()] = None,
+) -> GenerateOutcome:
     """
     Single entry for the AI Assist chat.
 
@@ -118,24 +123,36 @@ async def assist(req: AssistRequest) -> GenerateOutcome:
     if not req.prompt.strip():
         raise HTTPException(status_code=422, detail="prompt is required")
 
-    # EDIT: a form was provided -> change it.
-    if req.base_json is not None:
-        if not isinstance(req.base_json, dict) or "sections" not in req.base_json:
-            raise HTTPException(
-                status_code=422,
-                detail="base_json must be a form object with a 'sections' array",
+    kind = "edit" if req.base_json is not None else "generate"
+    begin_trace(logger, "assist", kind=kind)
+    async with track_request(
+        api="/form-ai/assist",
+        kind=kind,
+        prompt=req.prompt,
+        session_id=x_ai_session_id,
+    ) as run:
+        if req.base_json is not None:
+            if not isinstance(req.base_json, dict) or "sections" not in req.base_json:
+                raise HTTPException(
+                    status_code=422,
+                    detail="base_json must be a form object with a 'sections' array",
+                )
+            result = await _run_edit(
+                req.base_json,
+                req.prompt,
+                req.target_field_ids,
+                dismissed_kb_recommendations=req.dismissed_kb_recommendations,
             )
-        return await _run_edit(
-            req.base_json,
-            req.prompt,
-            req.target_field_ids,
-            dismissed_kb_recommendations=req.dismissed_kb_recommendations,
+        else:
+            result = await _run_generate(
+                req.prompt, dismissed_kb_recommendations=req.dismissed_kb_recommendations
+            )
+        run["outcome"] = (
+            "needs_clarification"
+            if isinstance(result, ClarificationResponse)
+            else "done"
         )
-
-    # GENERATE: no form yet -> create one from the description.
-    return await _run_generate(
-        req.prompt, dismissed_kb_recommendations=req.dismissed_kb_recommendations
-    )
+        return result
 
 
 # --- Document upload endpoint (multipart) -----------------------------------
@@ -150,6 +167,7 @@ async def assist(req: AssistRequest) -> GenerateOutcome:
 async def assist_document(
     file: UploadFile = File(..., description="The source document (PDF, DOCX, image, or text)."),
     prompt: str | None = Form(default=None, description="Optional instruction; a server default is used if blank."),
+    x_ai_session_id: Annotated[str | None, Header()] = None,
     base_json: str | None = Form(
         default=None,
         description=(
@@ -198,32 +216,42 @@ async def assist_document(
         provider=getattr(provider, "name", type(provider).__name__),
     )
     outcome = "error"
-    try:
-        result = await run_document_flow(
-            file_bytes=data,
-            filename=file.filename or "document",
-            content_type=file.content_type,
-            instruction=prompt,
-            provider=provider,
-            base_form=base_form,
-            fast_provider=get_fast_provider(),
-        )
-        if result.status is GenerateStatus.FAILED:
-            outcome = "failed"
-            logger.error(
-                "assist-document FAILED (%d errors): %s",
-                len(result.errors),
-                " | ".join(result.errors)[:1500],
+    async with track_request(
+        api="/form-ai/assist-document",
+        kind="document",
+        prompt=prompt,
+        file_name=file.filename,
+        session_id=x_ai_session_id,
+    ) as run:
+        try:
+            result = await run_document_flow(
+                file_bytes=data,
+                filename=file.filename or "document",
+                content_type=file.content_type,
+                instruction=prompt,
+                provider=provider,
+                base_form=base_form,
+                fast_provider=get_fast_provider(),
             )
-            raise HTTPException(status_code=422, detail={"errors": result.errors})
-        outcome = "done"
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("assist-document crashed")
-        raise
-    finally:
-        log_summary(logger, outcome)
+            if result.status is GenerateStatus.FAILED:
+                outcome = "failed"
+                run["outcome"] = "failed"
+                logger.error(
+                    "assist-document FAILED (%d errors): %s",
+                    len(result.errors),
+                    " | ".join(result.errors)[:1500],
+                )
+                raise HTTPException(status_code=422, detail={"errors": result.errors})
+            outcome = "done"
+            run["outcome"] = "done"
+        except HTTPException:
+            raise
+        except Exception:
+            run["outcome"] = "crashed"
+            logger.exception("assist-document crashed")
+            raise
+        finally:
+            log_summary(logger, outcome)
 
     # Document mode creates a whole form (like generate): no "before" diff.
     return await _kb_followup_response(
@@ -238,6 +266,7 @@ async def assist_document(
 async def assist_document_stream(
     file: UploadFile = File(..., description="The source document (PDF, DOCX, image, or text)."),
     prompt: str | None = Form(default=None, description="Optional instruction; a server default is used if blank."),
+    x_ai_session_id: Annotated[str | None, Header()] = None,
     base_json: str | None = Form(
         default=None,
         description=(
@@ -275,6 +304,42 @@ async def assist_document_stream(
             has_instruction=bool(prompt and prompt.strip()),
             append=bool(base_json and base_json.strip()),
         )
+        async with track_request(
+            api="/form-ai/assist-document-stream",
+            kind="document",
+            prompt=prompt,
+            file_name=file.filename,
+            session_id=x_ai_session_id,
+        ) as run:
+            async for chunk in _assist_document_stream_events(
+                data=data,
+                file=file,
+                prompt=prompt,
+                base_json=base_json,
+                trace_started=trace_started,
+                run=run,
+            ):
+                yield chunk
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable proxy buffering (nginx) for live flush
+        },
+    )
+
+
+async def _assist_document_stream_events(
+    *,
+    data: bytes,
+    file: UploadFile,
+    prompt: str | None,
+    base_json: str | None,
+    trace_started: float,
+    run: dict[str, str],
+):
         # Guard rails first — emit as an error event (stream has 200 status).
         try:
             parsed_base = _parse_optional_base_json(base_json)
@@ -282,21 +347,25 @@ async def assist_document_stream(
             detail = exc.detail
             errors = [detail] if isinstance(detail, str) else [str(detail)]
             yield _sse({"type": "error", "errors": errors})
+            run["outcome"] = "rejected"
             return
         if not data:
             logger.error("assist-document-stream rejected: empty upload")
             yield _sse({"type": "error", "errors": ["The uploaded file is empty."]})
+            run["outcome"] = "rejected"
             return
         if len(data) > _MAX_UPLOAD_BYTES:
             mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
             logger.error("assist-document-stream rejected: %d bytes > limit", len(data))
             yield _sse({"type": "error", "errors": [f"File too large (limit {mb} MB)."]})
+            run["outcome"] = "rejected"
             return
         try:
             provider = get_provider()
         except LLMError as exc:
             logger.error("assist-document-stream: provider unavailable: %s", exc)
             yield _sse({"type": "error", "errors": [str(exc)]})
+            run["outcome"] = "rejected"
             return
 
         outcome = "ended-without-terminal-event"
@@ -362,16 +431,8 @@ async def assist_document_stream(
             logger.exception("assist-document-stream crashed")
             yield _sse({"type": "error", "errors": [f"Streaming failed: {exc}"]})
         finally:
+            run["outcome"] = outcome
             log_summary(logger, outcome)
-
-    return StreamingResponse(
-        event_source(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # disable proxy buffering (nginx) for live flush
-        },
-    )
 
 
 def _parse_optional_base_json(base_json: str | None) -> dict | None:
@@ -462,10 +523,13 @@ async def _run_generate(
 
     try:
         provider = get_provider()
+        fast_provider = get_fast_provider()
     except LLMError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    result = await run_generate_flow(description, provider)
+    result = await run_generate_flow(
+        description, provider, fast_provider=fast_provider
+    )
     if result.status is GenerateStatus.FAILED:
         raise HTTPException(status_code=422, detail={"errors": result.errors})
 
@@ -637,7 +701,10 @@ async def _run_edit(
     responses={422: {"model": ErrorResponse}},
     tags=["workflow-ai"],
 )
-async def workflow_assist(req: WorkflowAssistRequest) -> GenerateOutcome:
+async def workflow_assist(
+    req: WorkflowAssistRequest,
+    x_ai_session_id: Annotated[str | None, Header()] = None,
+) -> GenerateOutcome:
     """
     Single entry for the Workflow Builder AI Assist chat.
 
@@ -655,28 +722,41 @@ async def workflow_assist(req: WorkflowAssistRequest) -> GenerateOutcome:
     if not req.prompt.strip():
         raise HTTPException(status_code=422, detail="prompt is required")
 
-    if req.base_json is not None:
-        # EDIT: a workflow form was provided — normalise shape inside the flow.
-        if isinstance(req.base_json, dict):
-            if "sections" not in req.base_json:
+    kind = "workflow_edit" if req.base_json is not None else "workflow_generate"
+    begin_trace(logger, "workflow-assist", kind=kind)
+    async with track_request(
+        api="/workflow-ai/assist",
+        kind=kind,
+        prompt=req.prompt,
+        session_id=x_ai_session_id,
+    ) as run:
+        if req.base_json is not None:
+            # EDIT: a workflow form was provided — normalise shape inside the flow.
+            if isinstance(req.base_json, dict):
+                if "sections" not in req.base_json:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "base_json as an object must contain a 'sections' array. "
+                            "For flat workflow forms, send base_json as a JSON array."
+                        ),
+                    )
+            elif not isinstance(req.base_json, list):
                 raise HTTPException(
                     status_code=422,
-                    detail=(
-                        "base_json as an object must contain a 'sections' array. "
-                        "For flat workflow forms, send base_json as a JSON array."
-                    ),
+                    detail="base_json must be a sections object or a flat Field array.",
                 )
-        elif not isinstance(req.base_json, list):
-            raise HTTPException(
-                status_code=422,
-                detail="base_json must be a sections object or a flat Field array.",
+            result = await _run_workflow_edit(
+                req.base_json, req.prompt, req.target_field_ids
             )
-        return await _run_workflow_edit(
-            req.base_json, req.prompt, req.target_field_ids
+        else:
+            result = await _run_workflow_generate(req.prompt)
+        run["outcome"] = (
+            "needs_clarification"
+            if isinstance(result, ClarificationResponse)
+            else "done"
         )
-
-    # GENERATE: no form yet — create one from the description.
-    return await _run_workflow_generate(req.prompt)
+        return result
 
 
 @router.post(
@@ -693,6 +773,7 @@ async def workflow_assist_document(
         default=None,
         description="Optional instruction; a server default is used if blank.",
     ),
+    x_ai_session_id: Annotated[str | None, Header()] = None,
 ) -> GenerateOutcome:
     """
     Workflow document-mode entry (multipart/form-data).
@@ -715,21 +796,30 @@ async def workflow_assist_document(
     except LLMError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    result = await run_workflow_document_flow(
-        file_bytes=data,
-        filename=file.filename or "document",
-        content_type=file.content_type,
-        instruction=prompt,
-        provider=provider,
-    )
-    if result.status is WorkflowGenerateStatus.FAILED:
-        raise HTTPException(status_code=422, detail={"errors": result.errors})
-
-    return GenerateResponse(
-        form=result.form or {},
-        warnings=result.warnings,
-        diff=None,
-    )
+    begin_trace(logger, "workflow-assist-document", file=file.filename)
+    async with track_request(
+        api="/workflow-ai/assist-document",
+        kind="workflow_document",
+        prompt=prompt,
+        file_name=file.filename,
+        session_id=x_ai_session_id,
+    ) as run:
+        result = await run_workflow_document_flow(
+            file_bytes=data,
+            filename=file.filename or "document",
+            content_type=file.content_type,
+            instruction=prompt,
+            provider=provider,
+        )
+        if result.status is WorkflowGenerateStatus.FAILED:
+            run["outcome"] = "failed"
+            raise HTTPException(status_code=422, detail={"errors": result.errors})
+        run["outcome"] = "done"
+        return GenerateResponse(
+            form=result.form or {},
+            warnings=result.warnings,
+            diff=None,
+        )
 
 
 @router.post("/workflow-ai/assist-document-stream", tags=["workflow-ai"])
@@ -741,6 +831,7 @@ async def workflow_assist_document_stream(
         default=None,
         description="Optional instruction; a server default is used if blank.",
     ),
+    x_ai_session_id: Annotated[str | None, Header()] = None,
 ) -> StreamingResponse:
     """
     Streaming workflow document-mode entry (Server-Sent Events).
@@ -758,37 +849,51 @@ async def workflow_assist_document_stream(
     data = await file.read()
 
     async def event_source():
-        if not data:
-            yield _sse({"type": "error", "errors": ["The uploaded file is empty."]})
-            return
-        if len(data) > _MAX_UPLOAD_BYTES:
-            mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
-            yield _sse(
-                {"type": "error", "errors": [f"File too large (limit {mb} MB)."]}
-            )
-            return
-        try:
-            provider = get_provider()
-        except LLMError as exc:
-            yield _sse({"type": "error", "errors": [str(exc)]})
-            return
+        begin_trace(logger, "workflow-assist-document-stream", file=file.filename)
+        async with track_request(
+            api="/workflow-ai/assist-document-stream",
+            kind="workflow_document",
+            prompt=prompt,
+            file_name=file.filename,
+            session_id=x_ai_session_id,
+        ) as run:
+            if not data:
+                yield _sse({"type": "error", "errors": ["The uploaded file is empty."]})
+                run["outcome"] = "rejected"
+                return
+            if len(data) > _MAX_UPLOAD_BYTES:
+                mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
+                yield _sse(
+                    {"type": "error", "errors": [f"File too large (limit {mb} MB)."]}
+                )
+                run["outcome"] = "rejected"
+                return
+            try:
+                provider = get_provider()
+            except LLMError as exc:
+                yield _sse({"type": "error", "errors": [str(exc)]})
+                run["outcome"] = "rejected"
+                return
 
-        try:
-            async for event, payload in run_workflow_document_flow_stream(
-                file_bytes=data,
-                filename=file.filename or "document",
-                content_type=file.content_type,
-                instruction=prompt,
-                provider=provider,
-            ):
-                if event == "delta":
-                    yield _sse({"type": "delta", "text": payload})
-                elif event == "done":
-                    yield _sse({"type": "done", "form": payload})
-                elif event == "error":
-                    yield _sse({"type": "error", "errors": payload})
-        except Exception as exc:
-            yield _sse({"type": "error", "errors": [f"Streaming failed: {exc}"]})
+            try:
+                async for event, payload in run_workflow_document_flow_stream(
+                    file_bytes=data,
+                    filename=file.filename or "document",
+                    content_type=file.content_type,
+                    instruction=prompt,
+                    provider=provider,
+                ):
+                    if event == "delta":
+                        yield _sse({"type": "delta", "text": payload})
+                    elif event == "done":
+                        run["outcome"] = "done"
+                        yield _sse({"type": "done", "form": payload})
+                    elif event == "error":
+                        run["outcome"] = "failed"
+                        yield _sse({"type": "error", "errors": payload})
+            except Exception as exc:
+                run["outcome"] = "crashed"
+                yield _sse({"type": "error", "errors": [f"Streaming failed: {exc}"]})
 
     return StreamingResponse(
         event_source(),

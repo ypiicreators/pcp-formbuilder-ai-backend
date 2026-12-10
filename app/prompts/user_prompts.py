@@ -69,6 +69,17 @@ Create a Form Builder configuration for the following requirement. Infer sensibl
 field types, validations, and options. Use "en" labels (add "pa" only if the
 requirement provides Punjabi text).
 
+Emit COMPACT valid JSON: only the sections and fields named in the requirement.
+Omit empty "pa"/"hi", omit false/empty optional keys, omit unused FEATURE CONTRACT
+properties. Do not invent extra sections. The server fills structural defaults
+(labels, empty locale keys, stub options) after parse — still emit real field
+types, stable ids, and real select/radio/checkbox options when the requirement
+names them (e.g. Male/Female for Gender).
+
+English/Punjabi pairs: ids applicant_name + applicant_name_pa (or <id> + <id>_pa).
+Enable transliteration on the ENGLISH field only; transliterationField is the
+Punjabi field id. Do not enable transliteration on the Punjabi field.
+
 If the requirement asks for a total / sum of a specific table column (e.g.
 income), that column MUST be type "number" with "showTotal": true. Do not set
 showTotal on any other column unless the requirement also asks to sum it.

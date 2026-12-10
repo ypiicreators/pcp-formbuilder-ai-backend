@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     llm_provider: str = "anthropic"
 
     # Bounded repair loop: max number of repair attempts before bailing out.
-    max_repair_attempts: int = 2
+    # 1 = one fix pass after a failed validate; more attempts multiply Sonnet cost.
+    max_repair_attempts: int = 1
 
     # When True, generate-mode rejects vague prompts (no fields/service named)
     # and asks the admin for detail instead of inventing a default form.
@@ -52,9 +53,9 @@ class Settings(BaseSettings):
     # Drop these into .env when credentials are available; no code change needed.
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-5"
-    # Optional faster/cheaper model for slim edits & spec extraction; falls back
-    # to anthropic_model when empty.
-    anthropic_fast_model: str = ""
+    # Faster/cheaper model for slim edits & spec extraction. Empty = use
+    # anthropic_model (Sonnet) for every call.
+    anthropic_fast_model: str = "claude-haiku-4-5"
     anthropic_api_version: str = "2023-06-01"
     anthropic_base_url: str = "https://api.anthropic.com"
     anthropic_max_tokens: int = 8000
@@ -84,26 +85,56 @@ class Settings(BaseSettings):
     kb_prompt_max_entries: int = 12
 
     # Higher cap for one-shot spec enrich (skeleton + dependencies) only.
-    doc_spec_enrich_max_tokens: int = 24000
+    doc_spec_enrich_max_tokens: int = 16000
     # Repair only patches an already-large JSON; keep this below enrich.
     doc_spec_repair_max_tokens: int = 8000
     # Spec extract returns a compact field list. Retry uses the higher cap if
     # the first call is truncated.
     doc_spec_extract_max_tokens: int = 12000
     doc_spec_extract_retry_max_tokens: int = 16000
-    # Haiku screenshot transcript (option lists). Batches stay within Claude's
+    # Haiku screenshot transcript / spec. Batches stay within Claude's
     # per-request image cap.
     doc_screenshot_transcribe_max_tokens: int = 8000
     doc_screenshot_batch_size: int = 20
+    # Downscale screenshots before Haiku (vision tokens scale with pixels).
+    doc_screenshot_max_edge_px: int = 1280
+    doc_screenshot_jpeg_quality: int = 70
+    # Skip logos/icons when at least one larger screenshot remains.
+    doc_screenshot_min_edge_px: int = 80
+    doc_screenshot_min_bytes: int = 2000
+    # Run vision batches at the same time (same tokens, less wall time).
+    doc_screenshot_parallel_batches: bool = True
+    # Haiku returns a compact field spec from images (skips a second extract).
+    doc_screenshot_direct_spec: bool = True
 
     # Streamed enrich keeps bytes flowing, so the provider's per-read timeout cannot
-    # fire on a long output. A failed streamed attempt goes straight to the section
-    # path (no second full call).
+    # fire on a long output. A failed streamed attempt is not retried as a second
+    # full enrich (each attempt can run for minutes).
     doc_spec_enrich_use_stream: bool = True
 
+    # When false (default), a failed enrich/repair returns errors instead of
+    # N Sonnet calls (one per section). Set true only to restore the old fallback.
+    doc_spec_section_fallback: bool = False
+
+    # When false (default), extra add/remove/rename in the upload prompt is not
+    # a second LLM call. Address/beneficiary still come from KB bundles; other
+    # extras should be a follow-up edit. Set true to restore same-request delta.
+    doc_spec_llm_delta_on_upload: bool = False
+
     # How many spec sections are generated at the same time in the section-by-section
-    # fallback (sections are independent; merged back in document order).
+    # fallback (only used when doc_spec_section_fallback is true).
     doc_spec_section_concurrency: int = 4
+
+    # --- Usage / estimated cost (USD per 1M tokens) ------------------------
+    # Override when Anthropic list prices change. Cache-read is typically ~0.1x input.
+    usage_haiku_input_usd_per_mtok: float = 1.0
+    usage_haiku_output_usd_per_mtok: float = 5.0
+    usage_haiku_cache_read_usd_per_mtok: float = 0.1
+    usage_haiku_cache_write_usd_per_mtok: float = 1.25
+    usage_sonnet_input_usd_per_mtok: float = 3.0
+    usage_sonnet_output_usd_per_mtok: float = 15.0
+    usage_sonnet_cache_read_usd_per_mtok: float = 0.3
+    usage_sonnet_cache_write_usd_per_mtok: float = 3.75
 
     # --- CORS --------------------------------------------------------------
     # Comma-separated list of allowed origins (mirrors the extractor service).

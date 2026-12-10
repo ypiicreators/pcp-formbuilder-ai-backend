@@ -28,6 +28,7 @@ from typing import Any, Iterator
 
 _trace_id: ContextVar[str] = ContextVar("doc_trace_id", default="")
 _scope: ContextVar[str] = ContextVar("doc_trace_scope", default="")
+_stage: ContextVar[str] = ContextVar("doc_trace_stage", default="")
 _started: ContextVar[float] = ContextVar("doc_trace_started", default=0.0)
 # Shared (mutable) list: (label, seconds, status)
 _timings: ContextVar[list[tuple[str, float, str]] | None] = ContextVar(
@@ -37,6 +38,11 @@ _timings: ContextVar[list[tuple[str, float, str]] | None] = ContextVar(
 
 def current_trace() -> str:
     return _trace_id.get()
+
+
+def current_stage() -> str:
+    """Innermost `stage()` name, or the scope tag, or empty."""
+    return _stage.get() or _scope.get()
 
 
 def begin_trace(logger: logging.Logger, label: str, **ctx: Any) -> str:
@@ -89,6 +95,7 @@ def stage(logger: logging.Logger, name: str, **ctx: Any) -> Iterator[dict[str, A
     info: dict[str, Any] = {}
     started = time.monotonic()
     label = f"{_scope.get()}:{name}" if _scope.get() else name
+    stage_token = _stage.set(label)
     logger.info("STAGE %s start%s", name, _fmt(ctx))
     status = "ok"
     try:
@@ -117,6 +124,7 @@ def stage(logger: logging.Logger, name: str, **ctx: Any) -> Iterator[dict[str, A
             recorded.append((label, took, status))
         if status in ("ok", "closed"):
             logger.info("STAGE %s %s took=%.2fs%s", name, status, took, _fmt(info))
+        _stage.reset(stage_token)
 
 
 def log_summary(logger: logging.Logger, outcome: str) -> None:

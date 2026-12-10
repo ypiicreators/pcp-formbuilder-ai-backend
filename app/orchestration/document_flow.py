@@ -5,9 +5,9 @@ Supports two major workflows:
     1. Field-spec / application document (PDF, DOCX, image, plain text):
        - Deterministic pipe-table parser -> skeleton -> slim enrich call (fast, low tokens).
        - Layout-agnostic LLM spec extraction -> skeleton -> slim enrich call.
-       - When the admin also asks to add/remove/rename sections, the document is
-         extracted first; the instruction is then applied as a delta so extra
-         sections cannot replace fields that came from the upload.
+       - Address/beneficiary extras in the same prompt are KB bundles (0 LLM).
+         Other add/remove/rename extras are a follow-up edit unless
+         DOC_SPEC_LLM_DELTA_ON_UPLOAD is true.
 
   2. Reference Form Builder JSON (`.json` or JSON text with a `"sections"` array):
      - Blank / import instruction -> normalize, bind KB, validate (0 LLM tokens).
@@ -17,7 +17,8 @@ Supports two major workflows:
        to full compact Reference-Adapt generation for broad redesigns.
 
   DOCX path: text + tables are extracted server-side. Embedded screenshots are
-  transcribed first by the cheap vision model (Haiku); Sonnet only sees that text.
+  resized then read by Haiku into a field spec (or a text transcript fallback);
+  Sonnet only runs enrich on the Python skeleton.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from typing import Any, AsyncIterator
 from app.config import get_settings
 from app.core.compaction import compact_form
 from app.core.doc_content_gate import NOT_A_FORM_MESSAGE, document_is_not_a_form
-from app.core.doc_spec_parser import parse_field_spec_document
+from app.core.doc_spec_parser import ParsedFieldSpec, parse_field_spec_document
 from app.core.doc_trace import ensure_trace, stage
 from app.core.document_convert import (
     DocumentConversionError,
@@ -290,8 +291,9 @@ class _Prepared:
       - `reference_form`  : a parsed Form Builder JSON object (`.json` upload)
       - `attachment`      : a native file to attach (PDF/image/text)
       - `extracted_text`  : text pulled from a DOCX or text-layer PDF
-    `screenshots` holds raster images from a Word file until Haiku transcribes
-    them; they must be cleared before Sonnet spec extract.
+    `screenshots` holds raster images from a Word file until Haiku reads them;
+    they must be cleared before Sonnet enrich.
+    `vision_spec` is a field spec produced directly from screenshots (skips extract).
     `error` is set instead when the upload can't be used.
     """
 
@@ -299,6 +301,7 @@ class _Prepared:
     extracted_text: str | None = None
     reference_form: dict[str, Any] | None = None
     screenshots: list[Attachment] = dc_field(default_factory=list)
+    vision_spec: ParsedFieldSpec | None = None
     warnings: list[str] = dc_field(default_factory=list)
     error: str | None = None
 
@@ -479,6 +482,12 @@ async def run_document_flow_stream(
 
     extract_provider = fast_provider or provider
     parsed_spec = _parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None
+    if parsed_spec is None and prepared.vision_spec is not None:
+        parsed_spec = prepared.vision_spec
+        logger.info(
+            "document_flow(stream): using Haiku screenshot spec sections=%d",
+            len(parsed_spec.sections),
+        )
     if parsed_spec is None:
         yield progress_event("spec", "Understanding the document structure…")
         parsed_spec = await _extract_spec_traced(
@@ -490,16 +499,22 @@ async def run_document_flow_stream(
 
     delta_instruction = spec_delta_instruction(instruction)
     if parsed_spec and delta_instruction:
-        yield progress_event(
-            "spec",
-            "Adding the extra sections and changes from your instruction…",
-        )
-        parsed_spec = await _apply_spec_delta_traced(
-            parsed_spec,
-            delta_instruction,
-            extract_provider,
-        )
-    elif parsed_spec and instruction_requests_kb_bundles(instruction):
+        if get_settings().doc_spec_llm_delta_on_upload:
+            yield progress_event(
+                "spec",
+                "Adding the extra sections and changes from your instruction…",
+            )
+            parsed_spec = await _apply_spec_delta_traced(
+                parsed_spec,
+                delta_instruction,
+                extract_provider,
+            )
+        else:
+            logger.info(
+                "document_flow(stream): skipping spec_delta LLM; leftover extras=%s",
+                delta_instruction[:200],
+            )
+    if parsed_spec and instruction_requests_kb_bundles(instruction):
         yield progress_event(
             "spec",
             "Adding address and beneficiary sections from the Knowledge Base…",
@@ -675,13 +690,14 @@ async def _run_reference_form_flow(
 
 
 async def _hydrate_screenshots(prepared: _Prepared) -> _Prepared:
-    """Haiku-transcribe Word screenshots; Sonnet never receives the images."""
+    """Haiku reads Word screenshots into a spec (or transcript); Sonnet never sees images."""
     shots = list(prepared.screenshots or [])
     if not shots:
         return prepared
 
     from app.orchestration.screenshot_transcribe_flow import (
         SCREENSHOTS_NEED_VISION_MESSAGE,
+        extract_spec_from_screenshots,
         merge_captions_and_transcript,
         transcribe_screenshots,
     )
@@ -701,6 +717,21 @@ async def _hydrate_screenshots(prepared: _Prepared) -> _Prepared:
         prepared.error = SCREENSHOTS_NEED_VISION_MESSAGE
         prepared.screenshots = []
         return prepared
+
+    settings = get_settings()
+    if settings.doc_screenshot_direct_spec:
+        spec, spec_err, notes = await extract_spec_from_screenshots(
+            shots, captions, vision
+        )
+        prepared.warnings.extend(notes)
+        if spec is not None:
+            prepared.vision_spec = spec
+            prepared.screenshots = []
+            return prepared
+        logger.warning(
+            "document_flow: screenshot spec failed (%s); falling back to transcript",
+            spec_err,
+        )
 
     transcript, err = await transcribe_screenshots(shots, captions, vision)
     prepared.screenshots = []
@@ -836,6 +867,23 @@ async def _apply_spec_delta_traced(
     )
 
 
+async def _maybe_apply_spec_delta(parsed, instruction: str | None, provider: LLMProvider):
+    """Second LLM on the same upload is opt-in (DOC_SPEC_LLM_DELTA_ON_UPLOAD)."""
+    if parsed is None:
+        return parsed
+    delta_instruction = spec_delta_instruction(instruction)
+    if not delta_instruction:
+        return parsed
+    if not get_settings().doc_spec_llm_delta_on_upload:
+        logger.info(
+            "document_flow: skipping spec_delta LLM; leftover extras=%s "
+            "(KB bundles / a follow-up edit cover extras)",
+            delta_instruction[:200],
+        )
+        return parsed
+    return await _apply_spec_delta_traced(parsed, delta_instruction, provider)
+
+
 async def _resolve_spec(
     prepared: _Prepared,
     instruction: str | None,
@@ -844,6 +892,12 @@ async def _resolve_spec(
     is_reference_adapt: bool = False,
 ):
     parsed = _parse_spec_traced(prepared.extracted_text)
+    if parsed is None and prepared.vision_spec is not None:
+        logger.info(
+            "document_flow: using Haiku screenshot spec sections=%d",
+            len(prepared.vision_spec.sections),
+        )
+        parsed = prepared.vision_spec
     if parsed is None:
         parsed = await _extract_spec_traced(
             prepared,
@@ -852,9 +906,7 @@ async def _resolve_spec(
             is_reference_adapt=is_reference_adapt,
             document_only=True,
         )
-    delta_instruction = spec_delta_instruction(instruction)
-    if parsed is not None and delta_instruction:
-        parsed = await _apply_spec_delta_traced(parsed, delta_instruction, provider)
+    parsed = await _maybe_apply_spec_delta(parsed, instruction, provider)
     return parsed
 
 

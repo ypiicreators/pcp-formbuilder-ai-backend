@@ -25,9 +25,10 @@ def _sections(n: int) -> list[SpecSection]:
 def _settings(**overrides):
     base = dict(
         doc_spec_enrich_use_stream=True,
-        doc_spec_enrich_max_tokens=24000,
+        doc_spec_enrich_max_tokens=16000,
         doc_spec_section_concurrency=4,
-        max_repair_attempts=2,
+        doc_spec_section_fallback=False,
+        max_repair_attempts=1,
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -102,9 +103,8 @@ def test_stream_reports_real_progress_per_section(monkeypatch):
     assert events[-1][0] == "done"
 
 
-def test_failed_streamed_enrich_goes_to_sections_without_second_full_call(monkeypatch):
+def test_failed_streamed_enrich_errors_without_section_fallback(monkeypatch):
     monkeypatch.setattr(spec_enrich_flow, "get_settings", lambda: _settings())
-    monkeypatch.setattr(spec_document_flow, "get_settings", lambda: _settings())
     _accept_any_form(monkeypatch)
 
     class StreamFails(LLMProvider):
@@ -123,8 +123,55 @@ def test_failed_streamed_enrich_goes_to_sections_without_second_full_call(monkey
     async def must_not_run(*_a, **_k):
         raise AssertionError("_enrich_once must not run after a failed streamed attempt")
 
+    async def must_not_section(*_a, **_k):
+        raise AssertionError("section fallback must not run")
+
+    monkeypatch.setattr(spec_enrich_flow, "_enrich_once", must_not_run)
+    monkeypatch.setattr(spec_document_flow, "_generate_one_section", must_not_section)
+
+    async def collect():
+        return [
+            ev
+            async for ev in spec_enrich_flow.run_spec_enrich_flow_stream(
+                _sections(2), StreamFails(), None, finalize=_finalize
+            )
+        ]
+
+    events = asyncio.run(collect())
+    assert StreamFails.generate_calls == 0
+    assert events[-1][0] == "error"
+    assert any("Section-by-section" in e for e in events[-1][1])
+
+
+def test_failed_streamed_enrich_can_opt_in_section_fallback(monkeypatch):
+    monkeypatch.setattr(
+        spec_enrich_flow,
+        "get_settings",
+        lambda: _settings(doc_spec_section_fallback=True),
+    )
+    monkeypatch.setattr(
+        spec_document_flow,
+        "get_settings",
+        lambda: _settings(doc_spec_section_fallback=True),
+    )
+    _accept_any_form(monkeypatch)
+
+    class StreamFails(LLMProvider):
+        name = "stub"
+        supports_streaming = True
+
+        async def generate(self, *a, **k):
+            raise AssertionError("no non-streamed full call expected")
+
+        async def generate_stream(self, *a, **k):
+            raise LLMError("Anthropic request failed: read timeout")
+            yield  # pragma: no cover
+
     async def fake_section(sec, *_args, **_kwargs):
         return {"id": f"sec_{sec.number}"}, None
+
+    async def must_not_run(*_a, **_k):
+        raise AssertionError("_enrich_once must not run after a failed streamed attempt")
 
     monkeypatch.setattr(spec_enrich_flow, "_enrich_once", must_not_run)
     monkeypatch.setattr(spec_document_flow, "_generate_one_section", fake_section)
@@ -138,7 +185,6 @@ def test_failed_streamed_enrich_goes_to_sections_without_second_full_call(monkey
         ]
 
     events = asyncio.run(collect())
-    assert StreamFails.generate_calls == 0
     assert events[-1][0] == "done"
 
 

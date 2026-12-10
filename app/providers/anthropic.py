@@ -28,12 +28,20 @@ import httpx
 from app.core.doc_trace import stage
 from app.prompts.system_prompt import CONTRACTS_HEADER
 from app.providers.base import Attachment, LLMError, LLMProvider
+from app.usage.context import record_llm_usage
 
 logger = logging.getLogger("app.providers.anthropic")
 
 def _describe(exc: Exception) -> str:
     """Readable error text; httpx timeouts have an EMPTY str(), so include the type."""
     return f"{type(exc).__name__}: {exc}".rstrip(": ")
+
+
+def _as_int(value: object) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 #: Content types Claude reads as a native base64 `document` block.
@@ -128,6 +136,15 @@ class AnthropicProvider(LLMProvider):
                     "(raise the token limit or shrink the request)",
                     payload["max_tokens"],
                 )
+            record_llm_usage(
+                model=self._model,
+                input_tokens=_as_int(usage.get("input_tokens")),
+                output_tokens=_as_int(usage.get("output_tokens")),
+                cache_read_tokens=_as_int(usage.get("cache_read_input_tokens")),
+                cache_write_tokens=_as_int(usage.get("cache_creation_input_tokens")),
+                stop_reason=str(stop) if stop is not None else None,
+                streamed=False,
+            )
             content = self._extract_content(raw)
             return self.strip_code_fences(content)
 
@@ -233,6 +250,16 @@ class AnthropicProvider(LLMProvider):
                     ),
                     cache_read_input_tokens=meta.get("cache_read_input_tokens", 0),
                     stop_reason=meta.get("stop_reason"),
+                )
+                record_llm_usage(
+                    model=self._model,
+                    input_tokens=_as_int(meta.get("input_tokens")),
+                    output_tokens=_as_int(meta.get("output_tokens")),
+                    cache_read_tokens=_as_int(meta.get("cache_read_input_tokens")),
+                    cache_write_tokens=_as_int(meta.get("cache_creation_input_tokens")),
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    stop_reason=meta.get("stop_reason"),
+                    streamed=True,
                 )
 
             if meta.get("stop_reason") == "max_tokens":

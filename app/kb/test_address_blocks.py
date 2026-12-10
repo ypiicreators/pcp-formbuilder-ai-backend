@@ -53,6 +53,9 @@ def test_user_prompt_matches_address_insert():
     assert requested_address_section_ids("add correspondence address") == [
         CORRESPONDENCE_SECTION_ID
     ]
+    assert not instruction_asks_for_address_sections(
+        "create a section with applicant name english and punjabi"
+    )
 
 
 def test_address_bundle_and_policy_validate():
