@@ -175,3 +175,200 @@ def try_apply_fast_edit(
             return None
 
     return applied.form, result.warning_messages()
+
+
+_SECTION_ORDINAL = {
+    "first": 0,
+    "1": 0,
+    "one": 0,
+    "second": 1,
+    "2": 1,
+    "two": 1,
+    "third": 2,
+    "3": 2,
+    "three": 2,
+}
+
+_SECTION_MOVE_REL_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+)?"
+    r"(?:move|put|place|shift)\s+"
+    r"(?:the\s+)?(?:entire\s+)?(?:whole\s+)?"
+    r"(?:section\s+)?"
+    r"(?P<src>.+?)\s+"
+    r"(?:to\s+(?:be\s+)?)?"
+    r"(?P<rel>below|under|after|above|before)\s+"
+    r"(?:the\s+)?(?:entire\s+)?(?:whole\s+)?"
+    r"(?:section\s+)?"
+    r"(?P<dst>.+?)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+_SECTION_MOVE_END_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+)?"
+    r"(?:move|put|place|shift)\s+"
+    r"(?:the\s+)?(?:entire\s+)?(?:whole\s+)?"
+    r"(?:section\s+)?"
+    r"(?P<src>.+?)\s+"
+    r"to\s+(?:the\s+)?"
+    r"(?P<end>top|start|beginning|bottom|end)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def looks_like_section_reorder(instruction: str) -> bool:
+    cleaned = _clean_instruction(instruction)
+    if not cleaned:
+        return False
+    if _SECTION_MOVE_REL_RE.match(cleaned) or _SECTION_MOVE_END_RE.match(cleaned):
+        return True
+    return bool(
+        re.search(
+            r"\b(move|put|place|shift)\b[\s\S]{0,80}\bsection\b[\s\S]{0,80}"
+            r"\b(below|under|after|above|before|top|bottom)\b",
+            cleaned,
+            re.I,
+        )
+    )
+
+
+def _norm_section_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def _section_title_en(section: dict[str, Any]) -> str:
+    title = section.get("title")
+    if isinstance(title, dict):
+        return str(title.get("en") or "")
+    return str(title or "")
+
+
+def _resolve_section_id(form: dict[str, Any], name: str) -> str | None:
+    raw = _strip_quotes(name or "")
+    raw = re.sub(
+        r"^\s*(?:the\s+)?(?:entire\s+)?(?:whole\s+)?(?:section\s+)?",
+        "",
+        raw,
+        flags=re.I,
+    )
+    raw = re.sub(r"\s+section\s*$", "", raw, flags=re.I).strip()
+    if not raw:
+        return None
+    sections = [s for s in (form.get("sections") or []) if isinstance(s, dict) and s.get("id")]
+    if not sections:
+        return None
+    token = _norm_section_key(raw)
+    if token in _SECTION_ORDINAL:
+        idx = _SECTION_ORDINAL[token]
+        if 0 <= idx < len(sections):
+            return str(sections[idx]["id"])
+    if token.isdigit():
+        idx = int(token) - 1
+        if 0 <= idx < len(sections):
+            return str(sections[idx]["id"])
+    exact: list[str] = []
+    partial: list[str] = []
+    for sec in sections:
+        sid = str(sec["id"])
+        title = _norm_section_key(_section_title_en(sec))
+        sid_key = _norm_section_key(sid.replace("_", " "))
+        if token in {sid.lower(), sid_key, title}:
+            exact.append(sid)
+        elif token and (token in title or token in sid_key or title in token or sid_key in token):
+            partial.append(sid)
+    if len(exact) == 1:
+        return exact[0]
+    unique_partial = list(dict.fromkeys(partial))
+    if not exact and len(unique_partial) == 1:
+        return unique_partial[0]
+    return None
+
+
+def try_build_section_move_ops(
+    form: dict[str, Any],
+    instruction: str,
+) -> list[Op] | None:
+    cleaned = _clean_instruction(instruction)
+    if not cleaned or len(cleaned) > 220:
+        return None
+    if ";" in cleaned or "\n" in cleaned:
+        return None
+
+    rel = _SECTION_MOVE_REL_RE.match(cleaned)
+    if rel:
+        src = _resolve_section_id(form, rel.group("src"))
+        dst = _resolve_section_id(form, rel.group("dst"))
+        if not src or not dst or src == dst:
+            return None
+        where = rel.group("rel").lower()
+        if where in ("below", "under", "after"):
+            return [
+                Op(
+                    type=OpType.MOVE_SECTION,
+                    section_id=src,
+                    after_section_id=dst,
+                )
+            ]
+        return [
+            Op(
+                type=OpType.MOVE_SECTION,
+                section_id=src,
+                before_section_id=dst,
+            )
+        ]
+
+    end = _SECTION_MOVE_END_RE.match(cleaned)
+    if not end:
+        return None
+    src = _resolve_section_id(form, end.group("src"))
+    sections = [
+        str(s["id"])
+        for s in (form.get("sections") or [])
+        if isinstance(s, dict) and s.get("id")
+    ]
+    if not src or src not in sections or len(sections) < 2:
+        return None
+    others = [sid for sid in sections if sid != src]
+    place = end.group("end").lower()
+    if place in ("top", "start", "beginning"):
+        return [
+            Op(
+                type=OpType.MOVE_SECTION,
+                section_id=src,
+                before_section_id=others[0],
+            )
+        ]
+    return [
+        Op(
+            type=OpType.MOVE_SECTION,
+            section_id=src,
+            after_section_id=others[-1],
+        )
+    ]
+
+
+def try_apply_section_move(
+    form: dict[str, Any],
+    instruction: str,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """Zero-LLM whole-section reorder when the prompt names two sections clearly."""
+    from app.validation.validator import validate_form
+
+    ops = try_build_section_move_ops(form, instruction)
+    if not ops:
+        return None
+    applied = apply_change_set(form, ops)
+    if not applied.ok or applied.form is None:
+        return None
+    result = validate_form(applied.form)
+    if not result.ok:
+        preexisting = {
+            (e.code, e.field_id, e.path) for e in validate_form(form).errors
+        }
+        blocking = [
+            e
+            for e in result.errors
+            if (e.code, e.field_id, e.path) not in preexisting
+        ]
+        if blocking:
+            return None
+    return applied.form, result.warning_messages()

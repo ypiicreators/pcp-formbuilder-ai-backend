@@ -296,6 +296,7 @@ Apply the requested changes specifically to the target field(s) listed above. Do
         '  { "op": "addField",        "sectionId": "<section_id>", "value": { "id": "<new_id>", "type": "<FieldType>", "label": { "en": "<text>" } } },',
         '  { "op": "removeField",     "fieldId": "<id>" },',
         '  { "op": "moveField",       "fieldId": "<id>", "afterFieldId": "<existing_id>" } // or "sectionId": "<section_id>"',
+        '  { "op": "moveSection",     "sectionId": "<section_id>", "afterSectionId": "<other_section_id>" } // or "beforeSectionId"',
     ]
     if has_table:
         ops_lines.extend(
@@ -358,6 +359,7 @@ RULES:
 - Every fieldId / tableId / sectionId MUST exist in COMPACT VIEW, except new ids from addSection/addField/addColumn. For a new section, emit addSection BEFORE addField.
 - Never invent op names (no updateField/updateColumn/updateSection).
 - Move/reorder an existing field: use moveField (afterFieldId or sectionId). When moving to a new section, emit addSection with empty fields then moveField — never duplicate an id or remove+re-add.
+- Move/reorder an ENTIRE SECTION (keep all of its fields): use moveSection with that section's id plus afterSectionId (below/after) or beforeSectionId (above/before). Never remove+re-add the section. Never use moveField for a whole section.
 - Never change a field's "id" or "order", never replace section "fields"/"subSections" via setSectionProp, and never edit top-level metadata.
 - setProp / setSectionProp replace ONE property only (never re-emit a whole field/section).
 - For label change, emit setProp property "label" with {{"en":"<New Label>"}} (server preserves existing pa/hi locales if omitted, or pass them if provided).
@@ -458,10 +460,12 @@ Never fix validation by dropping whole sections or summarizing the form.
 CHANGE-SET REPAIR HINTS (edit mode):
 - Allowed ops only: setProp, unsetProp, setSectionProp, unsetSectionProp,
   setColumnProp, unsetColumnProp, addOption, removeOption, addField,
-  removeField, moveField, addColumn, removeColumn, moveColumn. Never invent
+  removeField, moveField, moveSection, addColumn, removeColumn, moveColumn. Never invent
   names like updateColumn.
 - Reorder / “place X after Y”: moveField with fieldId + afterFieldId. Never
   use setColumnProp for field order (setColumnProp always needs property).
+- Reorder a whole section: moveSection with sectionId + afterSectionId or
+  beforeSectionId. Do not rebuild the section with addSection.
 - Move an existing field into a new section: addSection (empty fields) then
   moveField with that sectionId. Never addField a second copy of the same id.
 - Show/hide a section: setSectionProp visibleWhen on sectionId. Values MUST be

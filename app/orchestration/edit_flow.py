@@ -51,7 +51,7 @@ from app.core.context_selector import (
     select_context,
     select_context_for_ids,
 )
-from app.core.fast_edit import try_apply_fast_edit
+from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
 from app.kb.address_blocks import (
     address_bundle_key_from_kb,
     instruction_asks_for_address_sections,
@@ -221,6 +221,19 @@ async def run_edit_flow(
             level,
             kb_snapshot=kb_snapshot,
         )
+
+    # --- 0. Whole-section reorder (no LLM when the prompt is unambiguous) --
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        section_out = try_apply_section_move(form, instruction)
+        if section_out is not None:
+            updated_form, section_warnings = section_out
+            logger.info("edit_flow: moved whole section (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                section_warnings,
+                "compact_full_form:section_move",
+            )
 
     # --- 1. Context selection (deterministic) -----------------------------
     if target_field_ids:
@@ -401,7 +414,7 @@ def _ops_for_targets(
         return ops
     kept: list[Op] = []
     for op in ops:
-        if op.type in (OpType.ADD_FIELD, OpType.ADD_SECTION):
+        if op.type in (OpType.ADD_FIELD, OpType.ADD_SECTION, OpType.MOVE_SECTION):
             kept.append(op)
             continue
         if op.type is OpType.ADD_COLUMN:

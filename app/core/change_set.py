@@ -53,6 +53,7 @@ class OpType(str, Enum):
     ADD_FIELD = "addField"         # add a new field to a section
     REMOVE_FIELD = "removeField"   # remove an existing field
     MOVE_FIELD = "moveField"       # reorder an existing field (after/before another)
+    MOVE_SECTION = "moveSection"   # reorder a whole section (after/before another section)
     ADD_COLUMN = "addColumn"       # append a column to a table / computed_table / verification
     REMOVE_COLUMN = "removeColumn" # remove a column from a table-like field
     MOVE_COLUMN = "moveColumn"     # reorder a table column (after/before another)
@@ -83,9 +84,11 @@ _UNKNOWN_OP_HINTS = {
     "setSection": "use setSectionProp (sectionId + property + value)",
     "patchColumn": "use setColumnProp",
     "patchField": "use setProp",
-    "move": "use moveField (fieldId + afterFieldId or beforeFieldId)",
-    "reorder": "use moveField (fieldId + afterFieldId or beforeFieldId)",
+    "move": "use moveField for fields, or moveSection for whole sections",
+    "reorder": "use moveField for fields, or moveSection for whole sections",
     "reorderField": "use moveField (fieldId + afterFieldId or beforeFieldId)",
+    "reorderSection": "use moveSection (sectionId + afterSectionId or beforeSectionId)",
+    "moveSectionAfter": "use moveSection (sectionId + afterSectionId or beforeSectionId)",
     "setOrder": "use moveField; never set property 'order'",
 }
 
@@ -103,6 +106,8 @@ class Op:
     section_id: str = ""        # for addField / setSectionProp / unsetSectionProp
     after_field_id: str = ""    # for moveField / moveColumn / addField placement
     before_field_id: str = ""   # for moveField / moveColumn / addField placement
+    after_section_id: str = ""  # for moveSection
+    before_section_id: str = ""  # for moveSection
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -398,6 +403,32 @@ def _parse_one(op_type: OpType, raw: dict, i: int) -> tuple[Op | None, str]:
             raw=raw,
         ), ""
 
+    if op_type is OpType.MOVE_SECTION:
+        sec = str(raw.get("sectionId") or "")
+        if not sec:
+            return None, f"op[{i}] moveSection requires 'sectionId'"
+        after_sec = str(
+            raw.get("afterSectionId") or raw.get("after_section_id") or ""
+        )
+        before_sec = str(
+            raw.get("beforeSectionId") or raw.get("before_section_id") or ""
+        )
+        if not after_sec and not before_sec:
+            return None, (
+                f"op[{i}] moveSection requires 'afterSectionId' or 'beforeSectionId'"
+            )
+        if sec in {after_sec, before_sec}:
+            return None, (
+                f"op[{i}] moveSection cannot place a section relative to itself"
+            )
+        return Op(
+            type=op_type,
+            section_id=sec,
+            after_section_id=after_sec,
+            before_section_id=before_sec,
+            raw=raw,
+        ), ""
+
     if op_type is OpType.ADD_COLUMN:
         tid = raw.get("tableId", "")
         newc = raw.get("value")
@@ -539,6 +570,7 @@ def apply_change_set(form: dict[str, Any], ops: list[Op]) -> ApplyResult:
                 OpType.ADD_FIELD,
                 OpType.REMOVE_FIELD,
                 OpType.MOVE_FIELD,
+                OpType.MOVE_SECTION,
                 OpType.ADD_COLUMN,
                 OpType.REMOVE_COLUMN,
                 OpType.MOVE_COLUMN,
@@ -585,6 +617,19 @@ def _validate_op_targets(
             op.section_id not in pending_new_sections
         ):
             return f"moveField targets unknown section '{op.section_id}'"
+
+    if op.type is OpType.MOVE_SECTION:
+        if not _find_section(form, op.section_id) and (
+            op.section_id not in pending_new_sections
+        ):
+            return f"moveSection targets unknown section '{op.section_id}'"
+        anchor = op.after_section_id or op.before_section_id
+        if (
+            anchor
+            and not _find_section(form, anchor)
+            and anchor not in pending_new_sections
+        ):
+            return f"moveSection anchor '{anchor}' is not a section on the form"
 
     if op.type in (OpType.ADD_OPTION, OpType.REMOVE_OPTION):
         entry = index.get_field(op.field_id)
@@ -1123,6 +1168,15 @@ def _apply_one(op: Op, form: dict) -> str:
         )
         return op.field_id
 
+    if op.type is OpType.MOVE_SECTION:
+        _move_section(
+            form,
+            op.section_id,
+            after_id=op.after_section_id,
+            before_id=op.before_section_id,
+        )
+        return op.section_id
+
     if op.type is OpType.ADD_COLUMN:
         table = index.get_field(op.table_id)
         table.node.setdefault("columns", []).append(copy.deepcopy(op.value))
@@ -1163,6 +1217,34 @@ def _find_section(form: dict, section_id: str) -> dict | None:
         if isinstance(section, dict) and section.get("id") == section_id:
             return section
     return None
+
+
+def _move_section(
+    form: dict,
+    section_id: str,
+    *,
+    after_id: str = "",
+    before_id: str = "",
+) -> None:
+    """Reorder a top-level section; keeps all of its fields and subsections."""
+    sections = form.setdefault("sections", [])
+    item = next(
+        (
+            s
+            for s in sections
+            if isinstance(s, dict) and s.get("id") == section_id
+        ),
+        None,
+    )
+    if item is None:
+        raise ValueError(f"section '{section_id}' not found")
+    _place_in_list(
+        sections,
+        item,
+        after_id=after_id,
+        before_id=before_id,
+        already_in_list=True,
+    )
 
 
 def _section_snapshot(section: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1430,6 +1512,23 @@ def list_changed_ids(
             after_sections.get(sid)
         ):
             ids.append(sid)
+
+    before_sids = [
+        str(s.get("id"))
+        for s in original.get("sections") or []
+        if isinstance(s, dict) and s.get("id")
+    ]
+    after_sids = [
+        str(s.get("id"))
+        for s in updated.get("sections") or []
+        if isinstance(s, dict) and s.get("id")
+    ]
+    if before_sids != after_sids:
+        for sid in after_sids:
+            if sid not in before_sids:
+                continue
+            if before_sids.index(sid) != after_sids.index(sid) and sid not in ids:
+                ids.append(sid)
 
     before_order = _section_field_orders(original)
     after_order = _section_field_orders(updated)

@@ -638,3 +638,76 @@ def test_coerce_form_static_option_values_rewrites_strings_and_conditions():
         "YES",
         "NO",
     ]
+
+
+def _three_sections() -> dict:
+    return {
+        "sections": [
+            {
+                "id": "application_details",
+                "title": {"en": "Application Details"},
+                "fields": [
+                    {"id": "applicant_name", "type": "text", "label": {"en": "Name"}},
+                ],
+            },
+            {
+                "id": "service_details",
+                "title": {"en": "Service Details"},
+                "fields": [
+                    {"id": "service_name", "type": "text", "label": {"en": "Service"}},
+                ],
+            },
+            {
+                "id": "documents",
+                "title": {"en": "Documents"},
+                "fields": [
+                    {"id": "id_proof", "type": "file", "label": {"en": "ID Proof"}},
+                ],
+            },
+        ]
+    }
+
+
+def test_move_section_below_another():
+    form = _three_sections()
+    parsed = parse_change_set(
+        [
+            {
+                "op": "moveSection",
+                "sectionId": "application_details",
+                "afterSectionId": "service_details",
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    ids = [s["id"] for s in applied.form["sections"]]
+    assert ids == ["service_details", "application_details", "documents"]
+    fields = applied.form["sections"][1]["fields"]
+    assert [f["id"] for f in fields] == ["applicant_name"]
+    assert "application_details" in list_changed_ids(form, applied.form)
+
+
+def test_move_section_above_another():
+    form = _three_sections()
+    parsed = parse_change_set(
+        [
+            {
+                "op": "moveSection",
+                "sectionId": "documents",
+                "beforeSectionId": "application_details",
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    ids = [s["id"] for s in applied.form["sections"]]
+    assert ids == ["documents", "application_details", "service_details"]
+
+
+def test_move_section_requires_anchor():
+    parsed = parse_change_set([{"op": "moveSection", "sectionId": "documents"}])
+    assert not parsed.ok
+    assert any("afterSectionId" in e for e in parsed.errors)
