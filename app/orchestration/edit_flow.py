@@ -52,6 +52,7 @@ from app.core.context_selector import (
     select_context_for_ids,
 )
 from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
+from app.core.paste_section import try_apply_pasted_section_update
 from app.kb.address_blocks import (
     address_bundle_key_from_kb,
     instruction_asks_for_address_sections,
@@ -222,7 +223,20 @@ async def run_edit_flow(
             kb_snapshot=kb_snapshot,
         )
 
-    # --- 0. Whole-section reorder (no LLM when the prompt is unambiguous) --
+    # --- 0. Pasted full-section JSON (LLM change-sets cannot replace 40+ fields)
+    if settings.edit_deterministic_fast_path:
+        pasted = try_apply_pasted_section_update(form, instruction)
+        if pasted is not None:
+            updated_form, paste_warnings = pasted
+            logger.info("edit_flow: replaced pasted section (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                paste_warnings,
+                "compact_full_form:paste_section",
+            )
+
+    # --- 0b. Whole-section reorder (no LLM when the prompt is unambiguous) --
     if settings.edit_deterministic_fast_path and not target_field_ids:
         section_out = try_apply_section_move(form, instruction)
         if section_out is not None:
