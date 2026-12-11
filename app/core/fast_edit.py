@@ -209,7 +209,20 @@ _SECTION_MOVE_END_RE = re.compile(
     r"(?:the\s+)?(?:entire\s+)?(?:whole\s+)?"
     r"(?:section\s+)?"
     r"(?P<src>.+?)\s+"
-    r"to\s+(?:the\s+)?"
+    r"(?:to|at)\s+(?:the\s+)?"
+    r"(?P<end>top|start|beginning|bottom|end)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+# "Applicant’s eKYC (...) section should be placed at top"
+_SECTION_MOVE_SHOULD_RE = re.compile(
+    r"^\s*(?:please\s+|kindly\s+)?"
+    r"(?:the\s+)?"
+    r"(?P<src>.+?)\s+"
+    r"(?:section\s+)?"
+    r"(?:should|must|needs?\s+to|has\s+to)\s+(?:be\s+)?"
+    r"(?:placed|moved|put|shifted)\s+"
+    r"(?:at|to)\s+(?:the\s+)?"
     r"(?P<end>top|start|beginning|bottom|end)\s*[.!?]?\s*$",
     re.IGNORECASE,
 )
@@ -219,12 +232,16 @@ def looks_like_section_reorder(instruction: str) -> bool:
     cleaned = _clean_instruction(instruction)
     if not cleaned:
         return False
-    if _SECTION_MOVE_REL_RE.match(cleaned) or _SECTION_MOVE_END_RE.match(cleaned):
+    if (
+        _SECTION_MOVE_REL_RE.match(cleaned)
+        or _SECTION_MOVE_END_RE.match(cleaned)
+        or _SECTION_MOVE_SHOULD_RE.match(cleaned)
+    ):
         return True
     return bool(
         re.search(
-            r"\b(move|put|place|shift)\b[\s\S]{0,80}\bsection\b[\s\S]{0,80}"
-            r"\b(below|under|after|above|before|top|bottom)\b",
+            r"\b(move|put|place|placed|shift)\b[\s\S]{0,120}\b"
+            r"(below|under|after|above|before|top|bottom)\b",
             cleaned,
             re.I,
         )
@@ -316,7 +333,9 @@ def try_build_section_move_ops(
             )
         ]
 
-    end = _SECTION_MOVE_END_RE.match(cleaned)
+    end = _SECTION_MOVE_END_RE.match(cleaned) or _SECTION_MOVE_SHOULD_RE.match(
+        cleaned
+    )
     if not end:
         return None
     src = _resolve_section_id(form, end.group("src"))

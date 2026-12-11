@@ -71,3 +71,41 @@ def test_prompt_moves_section_to_top():
 
 def test_field_rename_is_not_a_section_move():
     assert try_build_section_move_ops(_three_sections(), "rename applicant name to Full Name") is None
+
+
+def test_should_be_placed_at_top_prompt():
+    form = {
+        "sections": [
+            {
+                "id": "application_details",
+                "title": {"en": "Application Details"},
+                "fields": [{"id": "name", "type": "text", "label": {"en": "Name"}}],
+            },
+            {
+                "id": "applicant_ekyc",
+                "title": {
+                    "en": "Applicant’s eKYC (Recommended for faster processing)"
+                },
+                "fields": [
+                    {"id": "aadhaar", "type": "text", "label": {"en": "Aadhaar"}},
+                ],
+            },
+            {
+                "id": "documents",
+                "title": {"en": "Documents"},
+                "fields": [{"id": "id_proof", "type": "file", "label": {"en": "ID"}}],
+            },
+        ]
+    }
+    out = try_apply_section_move(
+        form,
+        "Applicant’s eKYC (Recommended for faster processing) section should be placed at top",
+    )
+    assert out is not None
+    updated, _ = out
+    assert [s["id"] for s in updated["sections"]] == [
+        "applicant_ekyc",
+        "application_details",
+        "documents",
+    ]
+    assert [f["id"] for f in updated["sections"][0]["fields"]] == ["aadhaar"]
