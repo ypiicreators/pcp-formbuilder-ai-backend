@@ -35,6 +35,10 @@ from typing import Any
 
 from app.config import get_settings
 from app.core.change_set import _loads_tolerant
+from app.kb.catalog import KbCatalog
+from app.kb.loader import fetch_live_kb
+from app.kb.prompt import build_kb_prompt_block
+from app.kb.workflow_kb import apply_workflow_kb
 from app.prompts.workflow_system_prompt import get_workflow_system_prompt
 from app.prompts.workflow_user_prompts import (
     build_workflow_nl_prompt,
@@ -76,8 +80,12 @@ async def run_workflow_generate_flow(
     )
     wants_flat = not wants_sections
 
+    kb_snapshot = await fetch_live_kb(catalog=KbCatalog.workflow)
     system_prompt = get_workflow_system_prompt()
     user_prompt = build_workflow_nl_prompt(description)
+    kb_block = build_kb_prompt_block(kb_snapshot, description, mode="generate")
+    if kb_block:
+        user_prompt = f"{user_prompt}\n\n{kb_block}"
 
     # --- First LLM call ---------------------------------------------------
     try:
@@ -88,7 +96,12 @@ async def run_workflow_generate_flow(
             errors=[f"LLM call failed: {exc}"],
         )
 
-    outcome = _parse_and_validate_workflow(raw, wants_flat=wants_flat)
+    outcome = _parse_and_validate_workflow(
+        raw,
+        wants_flat=wants_flat,
+        kb_snapshot=kb_snapshot,
+        user_text=description,
+    )
     if outcome.ok:
         return WorkflowGenerateResult(
             status=WorkflowGenerateStatus.PROPOSAL,
@@ -112,7 +125,12 @@ async def run_workflow_generate_flow(
                 status=WorkflowGenerateStatus.FAILED,
                 errors=[f"LLM repair call failed: {exc}"],
             )
-        outcome = _parse_and_validate_workflow(last_raw, wants_flat=wants_flat)
+        outcome = _parse_and_validate_workflow(
+            last_raw,
+            wants_flat=wants_flat,
+            kb_snapshot=kb_snapshot,
+            user_text=description,
+        )
         if outcome.ok:
             return WorkflowGenerateResult(
                 status=WorkflowGenerateStatus.PROPOSAL,
@@ -140,7 +158,13 @@ class _WorkflowOutcome:
     errors: list[str] = dc_field(default_factory=list)
 
 
-def _parse_and_validate_workflow(raw: str, wants_flat: bool = False) -> _WorkflowOutcome:
+def _parse_and_validate_workflow(
+    raw: str,
+    wants_flat: bool = False,
+    *,
+    kb_snapshot: list | None = None,
+    user_text: str = "",
+) -> _WorkflowOutcome:
     """
     Parse raw LLM text into a workflow form and validate it.
 
@@ -167,8 +191,15 @@ def _parse_and_validate_workflow(raw: str, wants_flat: bool = False) -> _Workflo
         result = validate_workflow_form(wrapped)
         if not result.ok:
             return _WorkflowOutcome(ok=False, errors=result.error_messages())
-        # Return as flat array (what was requested).
-        return _WorkflowOutcome(ok=True, form=obj, warnings=result.warning_messages())
+        form_out: dict[str, Any] | list[dict[str, Any]] = obj
+        kb_warnings: list[str] = []
+        if kb_snapshot:
+            form_out, kb_warnings = apply_workflow_kb(obj, kb_snapshot, user_text)
+        return _WorkflowOutcome(
+            ok=True,
+            form=form_out,
+            warnings=result.warning_messages() + kb_warnings,
+        )
 
     if not isinstance(obj, dict) or not isinstance(obj.get("sections"), list):
         return _WorkflowOutcome(
@@ -183,13 +214,24 @@ def _parse_and_validate_workflow(raw: str, wants_flat: bool = False) -> _Workflo
     if not result.ok:
         return _WorkflowOutcome(ok=False, errors=result.error_messages())
 
-    # If we wanted a flat array but got sections, unwrap automatically.
+    kb_warnings: list[str] = []
+    form_out: dict[str, Any] | list[dict[str, Any]]
     if wants_flat:
         sections = obj.get("sections", [])
         flat_fields: list = []
         for sec in sections:
             if isinstance(sec, dict):
                 flat_fields.extend(sec.get("fields") or [])
-        return _WorkflowOutcome(ok=True, form=flat_fields, warnings=result.warning_messages())
+        form_out = flat_fields
+    else:
+        form_out = obj
 
-    return _WorkflowOutcome(ok=True, form=obj, warnings=result.warning_messages())
+    if kb_snapshot:
+        form_out, bind_w = apply_workflow_kb(form_out, kb_snapshot, user_text)
+        kb_warnings.extend(bind_w)
+
+    return _WorkflowOutcome(
+        ok=True,
+        form=form_out,
+        warnings=result.warning_messages() + kb_warnings,
+    )

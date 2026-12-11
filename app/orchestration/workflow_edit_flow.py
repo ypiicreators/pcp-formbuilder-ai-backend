@@ -37,6 +37,10 @@ from enum import Enum
 from typing import Any
 
 from app.config import get_settings
+from app.kb.catalog import KbCatalog
+from app.kb.loader import fetch_live_kb
+from app.kb.prompt import build_kb_prompt_block
+from app.kb.workflow_kb import apply_workflow_kb
 from app.core.change_set import (
     ApplyResult,
     apply_change_set,
@@ -184,11 +188,16 @@ async def run_workflow_edit_flow(
                 was_flat=was_flat,
             )
 
+    kb_snapshot = await fetch_live_kb(catalog=KbCatalog.workflow)
+
     # --- 3. First LLM call ------------------------------------------------
     system_prompt = get_workflow_system_prompt()
     user_prompt = build_workflow_edit_prompt(
         selection.context or {}, instruction, target_field_ids=target_field_ids
     )
+    kb_block = build_kb_prompt_block(kb_snapshot, instruction, mode="edit")
+    if kb_block:
+        user_prompt = f"{user_prompt}\n\n{kb_block}"
 
     try:
         raw_output = await provider.generate(system_prompt, user_prompt)
@@ -201,7 +210,9 @@ async def run_workflow_edit_flow(
         )
 
     # --- 4. Parse → Apply → Validate -------------------------------------
-    outcome = _parse_apply_validate_workflow(form, raw_output)
+    outcome = _parse_apply_validate_workflow(
+        form, raw_output, kb_snapshot=kb_snapshot, user_text=instruction
+    )
     if outcome.ok:
         return _finalize_workflow(
             form, outcome.updated, outcome.warnings,
@@ -226,7 +237,9 @@ async def run_workflow_edit_flow(
                 context_level=selection.level.value,
                 was_flat=was_flat,
             )
-        outcome = _parse_apply_validate_workflow(form, last_raw)
+        outcome = _parse_apply_validate_workflow(
+            form, last_raw, kb_snapshot=kb_snapshot, user_text=instruction
+        )
         if outcome.ok:
             return _finalize_workflow(
                 form, outcome.updated, outcome.warnings,
@@ -256,7 +269,11 @@ class _StepOutcome:
 
 
 def _parse_apply_validate_workflow(
-    form: dict[str, Any], raw: str
+    form: dict[str, Any],
+    raw: str,
+    *,
+    kb_snapshot: list | None = None,
+    user_text: str = "",
 ) -> _StepOutcome:
     """
     Parse a raw LLM change-set, apply it to the (sections-based) form, and
@@ -276,14 +293,26 @@ def _parse_apply_validate_workflow(
             errors=[f"change-set apply error: {e}" for e in applied.errors],
         )
 
-    result = validate_workflow_form(applied.form)
+    updated_form = applied.form
+    kb_warnings: list[str] = []
+    if kb_snapshot:
+        normalized_out, bind_w = apply_workflow_kb(
+            updated_form, kb_snapshot, user_text
+        )
+        if isinstance(normalized_out, dict):
+            updated_form = normalized_out
+        kb_warnings.extend(bind_w)
+        result = validate_workflow_form(updated_form)
+    else:
+        result = validate_workflow_form(updated_form)
+
     if not result.ok:
         return _StepOutcome(ok=False, errors=result.error_messages())
 
     return _StepOutcome(
         ok=True,
-        updated=applied.form,
-        warnings=result.warning_messages(),
+        updated=updated_form,
+        warnings=result.warning_messages() + kb_warnings,
     )
 
 

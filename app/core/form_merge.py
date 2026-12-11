@@ -17,6 +17,48 @@ from app.core.form_index import build_index
 _ID_SUFFIX_RE = re.compile(r"^(.*)_(\d+)$")
 
 
+def ensure_unique_field_ids(
+    form: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """
+    Rename later occurrences when the same field id appears more than once.
+
+    First occurrence keeps its id; duplicates get ``id_2``, ``id_3``, etc.
+    Does not rewrite cross-field references (duplicates usually share
+    visibleWhen on other fields, not on each other).
+    """
+    if not isinstance(form, dict):
+        return form, []
+    out = copy.deepcopy(form)
+    warnings: list[str] = []
+    used: set[str] = set()
+    renamed = 0
+    for section in out.get("sections") or []:
+        if not isinstance(section, dict):
+            continue
+        for field in _iter_section_fields(section):
+            fid = field.get("id")
+            if not isinstance(fid, str) or not fid:
+                continue
+            if fid not in used:
+                used.add(fid)
+                continue
+            new_id = _unique_id(fid, used)
+            field["id"] = new_id
+            used.add(new_id)
+            renamed += 1
+            warnings.append(
+                f"Renamed duplicate field id '{fid}' to '{new_id}' "
+                f"({field.get('label', {}).get('en', '') or 'field'})."
+            )
+    if renamed:
+        warnings.insert(
+            0,
+            f"Fixed {renamed} duplicate field id(s); every field id is now globally unique.",
+        )
+    return out, warnings
+
+
 def merge_generated_sections(
     base_form: dict[str, Any],
     generated_form: dict[str, Any],

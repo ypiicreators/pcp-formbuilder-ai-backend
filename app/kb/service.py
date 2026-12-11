@@ -8,8 +8,9 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.kb import repository as repo
+from app.kb.catalog import KbCatalog, doc_catalog
 from app.kb.loader import invalidate_kb_cache
-from app.kb.logic import pending_of, snap, to_entry, to_release
+from app.kb.logic import pending_of, to_entry, to_release
 from app.kb.schemas import (
     KbChangeType,
     KbCreateInput,
@@ -20,7 +21,6 @@ from app.kb.schemas import (
     KbPendingChange,
     KbPublishInput,
     KbRelease,
-    KbStatus,
     KbUpdateInput,
 )
 from app.kb.validate import same_content, validate_create, validate_update
@@ -47,6 +47,7 @@ async def ensure_ready(db: AsyncIOMotorDatabase) -> None:
 async def list_entries(
     db: AsyncIOMotorDatabase,
     *,
+    catalog: KbCatalog,
     search: str | None,
     kind: str | None,
     status: str | None,
@@ -54,10 +55,12 @@ async def list_entries(
     page_size: int,
 ) -> KbListResult:
     await ensure_ready(db)
-    recs = await repo.list_entries(db)
+    recs = await repo.list_entries(db, catalog)
     q = (search or "").strip().lower()
 
     def matches(rec: dict[str, Any]) -> bool:
+        if doc_catalog(rec) != catalog:
+            return False
         if q:
             kw = rec.get("appliesTo", {}).get("keywords") or []
             if (
@@ -86,11 +89,13 @@ async def list_entries(
     )
 
 
-async def get_entry_versions(db: AsyncIOMotorDatabase, key: str) -> list[KbEntryVersion]:
+async def get_entry_versions(
+    db: AsyncIOMotorDatabase, key: str, *, catalog: KbCatalog
+) -> list[KbEntryVersion]:
     await ensure_ready(db)
-    if not await repo.get_entry(db, key):
+    if not await repo.get_entry(db, key, catalog):
         raise KbError(404, [f'Entry "{key}" was not found.'])
-    docs = await repo.entry_versions(db, key)
+    docs = await repo.entry_versions(db, key, catalog)
     return [KbEntryVersion.model_validate(d) for d in docs]
 
 
@@ -99,11 +104,12 @@ async def create_entry(db: AsyncIOMotorDatabase, inp: KbCreateInput, *, actor: s
     errors = validate_create(inp)
     if errors:
         raise KbError(422, errors)
-    if await repo.get_entry(db, inp.key):
-        raise KbError(409, [f'An entry with key "{inp.key}" already exists.'])
+    if await repo.get_entry(db, inp.key, inp.catalog):
+        raise KbError(409, [f'An entry with key "{inp.key}" already exists in this catalog.'])
 
     rec: dict[str, Any] = {
         "key": inp.key,
+        "catalog": inp.catalog.value,
         "kind": inp.kind.value,
         "title": inp.title,
         "body": inp.body,
@@ -120,14 +126,19 @@ async def create_entry(db: AsyncIOMotorDatabase, inp: KbCreateInput, *, actor: s
 
 
 async def update_entry(
-    db: AsyncIOMotorDatabase, key: str, inp: KbUpdateInput, *, actor: str
+    db: AsyncIOMotorDatabase,
+    key: str,
+    inp: KbUpdateInput,
+    *,
+    catalog: KbCatalog,
+    actor: str,
 ) -> KbEntry:
     await ensure_ready(db)
-    errors = validate_update(inp)
+    errors = validate_update(inp, catalog=catalog)
     if errors:
         raise KbError(422, errors)
 
-    rec = await repo.get_entry(db, key)
+    rec = await repo.get_entry(db, key, catalog)
     if not rec:
         raise KbError(404, [f'Entry "{key}" was not found.'])
     if rec["version"] != inp.expectedVersion:
@@ -145,6 +156,7 @@ async def update_entry(
 
     rec = {
         **rec,
+        "catalog": catalog.value,
         "kind": inp.kind.value,
         "title": inp.title,
         "body": inp.body,
@@ -159,32 +171,41 @@ async def update_entry(
     return to_entry(rec)
 
 
-async def set_archived(db: AsyncIOMotorDatabase, key: str, archived: bool, *, actor: str) -> KbEntry:
+async def set_archived(
+    db: AsyncIOMotorDatabase,
+    key: str,
+    archived: bool,
+    *,
+    catalog: KbCatalog,
+    actor: str,
+) -> KbEntry:
     await ensure_ready(db)
-    rec = await repo.get_entry(db, key)
+    rec = await repo.get_entry(db, key, catalog)
     if not rec:
         raise KbError(404, [f'Entry "{key}" was not found.'])
     rec["archived"] = archived
     rec["updatedBy"] = actor
     rec["updatedAt"] = _now_iso()
     rec.pop("_id", None)
-    await db[repo.ENTRIES].replace_one({"key": key}, {"_id": key, **rec})
+    await repo.replace_entry(db, rec)
     return to_entry(rec)
 
 
-async def get_pending_changes(db: AsyncIOMotorDatabase) -> list[KbPendingChange]:
+async def get_pending_changes(
+    db: AsyncIOMotorDatabase, *, catalog: KbCatalog
+) -> list[KbPendingChange]:
     await ensure_ready(db)
-    recs = await repo.list_entries(db)
+    recs = await repo.list_entries(db, catalog)
     pending = [pending_of(r) for r in recs]
     out = [p for p in pending if p is not None]
     out.sort(key=lambda p: p.key)
     return out
 
 
-async def list_releases(db: AsyncIOMotorDatabase) -> list[KbRelease]:
+async def list_releases(db: AsyncIOMotorDatabase, *, catalog: KbCatalog) -> list[KbRelease]:
     await ensure_ready(db)
-    current_id = await repo.current_release_id(db)
-    releases = await repo.list_releases(db)
+    current_id = await repo.current_release_id(db, catalog)
+    releases = await repo.releases_for_catalog(db, catalog)
     return [
         to_release(r, is_current=r["id"] == current_id) for r in reversed(releases)
     ]
@@ -193,8 +214,9 @@ async def list_releases(db: AsyncIOMotorDatabase) -> list[KbRelease]:
 async def publish(
     db: AsyncIOMotorDatabase, inp: KbPublishInput, *, actor: str
 ) -> KbRelease:
+    catalog = inp.catalog
     await ensure_ready(db)
-    recs = await repo.list_entries(db)
+    recs = await repo.list_entries(db, catalog)
     pending = [p for p in (pending_of(r) for r in recs) if p is not None]
     if not pending:
         raise KbError(422, ["There are no changes to publish."])
@@ -210,7 +232,7 @@ async def publish(
         raise KbError(422, [f"These entries have no pending changes: {', '.join(unknown)}"])
 
     selected = [p for p in pending if p.key in keys]
-    releases = await repo.list_releases(db)
+    releases = await repo.releases_for_catalog(db, catalog)
     if releases:
         current = releases[-1]
         live_set = dict(current.get("liveSet") or {})
@@ -229,11 +251,12 @@ async def publish(
             live_set[r["key"]] = r["version"]
             r["liveVersion"] = r["version"]
         r.pop("_id", None)
-        await db[repo.ENTRIES].replace_one({"key": r["key"]}, {"_id": r["key"], **r})
+        await repo.replace_entry(db, r)
 
     number = base_number + 1
     release = {
-        "id": f"rel_{number}",
+        "id": f"rel_{catalog.value}_{number}",
+        "catalog": catalog.value,
         "number": number,
         "note": inp.note.strip(),
         "publishedBy": actor,
@@ -242,24 +265,30 @@ async def publish(
         "liveSet": live_set,
     }
     await repo.append_release(db, release)
-    invalidate_kb_cache()
+    invalidate_kb_cache(catalog)
     return to_release(release, is_current=True)
 
 
-async def rollback(db: AsyncIOMotorDatabase, release_id: str, *, actor: str) -> KbRelease:
+async def rollback(
+    db: AsyncIOMotorDatabase,
+    release_id: str,
+    *,
+    catalog: KbCatalog,
+    actor: str,
+) -> KbRelease:
     await ensure_ready(db)
-    releases = await repo.list_releases(db)
+    releases = await repo.releases_for_catalog(db, catalog)
     target = next((r for r in releases if r["id"] == release_id), None)
     if not target:
         raise KbError(404, ["Release not found."])
-    current_id = await repo.current_release_id(db)
+    current_id = await repo.current_release_id(db, catalog)
     current = next((r for r in releases if r["id"] == current_id), releases[-1])
     if target["id"] == current["id"]:
         raise KbError(422, ["That release is already current."])
 
     keys = set(current.get("liveSet", {})) | set(target.get("liveSet", {}))
     changes: list[KbPendingChange] = []
-    recs = {r["key"]: r for r in await repo.list_entries(db)}
+    recs = {r["key"]: r for r in await repo.list_entries(db, catalog)}
     for key in keys:
         from_v = current.get("liveSet", {}).get(key)
         to_v = target.get("liveSet", {}).get(key)
@@ -287,7 +316,8 @@ async def rollback(db: AsyncIOMotorDatabase, release_id: str, *, actor: str) -> 
     live_set = dict(target.get("liveSet") or {})
     number = current["number"] + 1
     release = {
-        "id": f"rel_{number}",
+        "id": f"rel_{catalog.value}_{number}",
+        "catalog": catalog.value,
         "number": number,
         "note": f"Rollback to release #{target['number']}",
         "publishedBy": actor,
@@ -296,6 +326,6 @@ async def rollback(db: AsyncIOMotorDatabase, release_id: str, *, actor: str) -> 
         "liveSet": live_set,
     }
     await repo.append_release(db, release)
-    await repo.update_entries_live_versions(db, live_set)
-    invalidate_kb_cache()
+    await repo.update_entries_live_versions(db, live_set, catalog=catalog, keys=keys)
+    invalidate_kb_cache(catalog)
     return to_release(release, is_current=True)

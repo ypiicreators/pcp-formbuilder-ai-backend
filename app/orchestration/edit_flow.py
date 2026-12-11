@@ -53,6 +53,7 @@ from app.core.context_selector import (
 )
 from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
 from app.core.paste_section import try_apply_pasted_section_update
+from app.core.table_api_payload import try_apply_table_api_payload_update
 from app.kb.address_blocks import (
     address_bundle_key_from_kb,
     instruction_asks_for_address_sections,
@@ -167,6 +168,18 @@ async def run_edit_flow(
                 updated_form,
                 section_warnings,
                 "compact_full_form:section_move",
+            )
+
+    if settings.edit_deterministic_fast_path:
+        payload_out = try_apply_table_api_payload_update(form, instruction)
+        if payload_out is not None:
+            updated_form, payload_warnings = payload_out
+            logger.info("edit_flow: table API trigger payload updated (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                payload_warnings,
+                "compact_full_form:table_api_payload",
             )
 
     # Canonical address / beneficiary sections come from published KB bundles —
@@ -884,6 +897,10 @@ def _finalize(
     kb_snapshot: list[dict[str, Any]] | None = None,
 ) -> EditResult:
     """Build the diff and package a PROPOSAL result."""
+    from app.core.form_merge import ensure_unique_field_ids
+
+    updated, dedupe_warnings = ensure_unique_field_ids(updated)
+    warnings = warnings + dedupe_warnings
     # Recompute changed ids from the applied form vs original (robust even if
     # the step didn't carry them forward).
     changed = list_changed_ids(original, updated)

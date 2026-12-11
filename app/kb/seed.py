@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.kb.catalog import KbCatalog
 from app.kb.logic import snap
 
 DEFAULT_ACTOR = "System (seed)"
+FORM_CATALOG = KbCatalog.form.value
 
 
 def _days_ago(days: int) -> str:
@@ -27,6 +29,7 @@ def build_seed_documents() -> tuple[list[dict[str, Any]], dict[str, list[dict[st
     ) -> dict[str, Any]:
         rec = {
             **base,
+            "catalog": FORM_CATALOG,
             "version": version,
             "liveVersion": live_version,
             "archived": False,
@@ -213,7 +216,8 @@ def build_seed_documents() -> tuple[list[dict[str, Any]], dict[str, list[dict[st
         )
 
     release = {
-        "id": "rel_1",
+        "id": "rel_form_1",
+        "catalog": FORM_CATALOG,
         "number": 1,
         "note": "Initial import of existing form-builder rules",
         "publishedBy": DEFAULT_ACTOR,

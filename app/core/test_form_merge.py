@@ -1,6 +1,6 @@
 """Unit tests for appending document-generated sections onto an existing form."""
 
-from app.core.form_merge import merge_generated_sections
+from app.core.form_merge import ensure_unique_field_ids, merge_generated_sections
 
 
 def _section(sid: str, *fields: tuple[str, str]) -> dict:
@@ -83,3 +83,33 @@ def test_colliding_section_ids_are_renamed():
 
     assert merged["sections"][0]["id"] == "details"
     assert merged["sections"][1]["id"] == "details_2"
+
+
+def test_duplicate_ids_in_same_section_are_renamed():
+    form = {
+        "sections": [
+            {
+                "id": "service_details",
+                "title": {"en": "Service Details", "pa": ""},
+                "fields": [
+                    {
+                        "id": "bank_name_3",
+                        "type": "select",
+                        "label": {"en": "Bank name", "pa": ""},
+                        "visibleWhen": {"payment_mode_2": [1, 2]},
+                    },
+                    {
+                        "id": "bank_name_3",
+                        "type": "select",
+                        "label": {"en": "Bank name", "pa": ""},
+                        "visibleWhen": {"payment_mode_2": [2]},
+                    },
+                ],
+            }
+        ]
+    }
+    fixed, warnings = ensure_unique_field_ids(form)
+    ids = [f["id"] for f in fixed["sections"][0]["fields"]]
+    assert ids == ["bank_name_3", "bank_name_4"]
+    assert ids[0] != ids[1]
+    assert any("duplicate" in w.lower() for w in warnings)

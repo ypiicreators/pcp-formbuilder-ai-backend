@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app.kb.catalog import KbCatalog
+
 
 class KbKind(str, Enum):
     template = "template"
@@ -50,6 +52,7 @@ class KbEntryInput(BaseModel):
 
 class KbCreateInput(KbEntryInput):
     key: str
+    catalog: KbCatalog = KbCatalog.form
 
 
 class KbUpdateInput(KbEntryInput):
@@ -58,6 +61,7 @@ class KbUpdateInput(KbEntryInput):
 
 class KbEntry(BaseModel):
     key: str
+    catalog: KbCatalog = KbCatalog.form
     kind: KbKind
     title: str
     body: str
@@ -99,10 +103,12 @@ class KbPendingChange(BaseModel):
 class KbPublishInput(BaseModel):
     note: str
     keys: list[str] | None = None
+    catalog: KbCatalog = KbCatalog.form
 
 
 class KbRelease(BaseModel):
     id: str
+    catalog: KbCatalog = KbCatalog.form
     number: int
     note: str
     publishedBy: str

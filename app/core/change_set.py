@@ -1004,6 +1004,16 @@ def _append_conditional_lock_ids(merged: dict[str, Any], extra_ids: list[str]) -
     merged["lock_filled_fields_conditional"] = _union_csv_ids(existing, extra_ids)
 
 
+def _deep_merge_dicts(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for key, val in patch.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
 def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     """Deep-merge partial api_config patches without dropping endpoint/mapping."""
     merged = copy.deepcopy(existing)
@@ -1026,6 +1036,12 @@ def _merge_api_config(existing: dict[str, Any], patch: dict[str, Any]) -> dict[s
         ):
             mapping_patch = val
             merged[key] = {**merged[key], **val}
+        elif (
+            key == "payload_mapping"
+            and isinstance(val, dict)
+            and isinstance(merged.get(key), dict)
+        ):
+            merged[key] = _deep_merge_dicts(merged[key], val)
         else:
             if key == "auto_fill_mapping" and isinstance(val, dict):
                 mapping_patch = val

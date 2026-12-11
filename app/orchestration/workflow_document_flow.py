@@ -23,6 +23,9 @@ import time
 from typing import Any, AsyncIterator
 
 from app.config import get_settings
+from app.kb.catalog import KbCatalog
+from app.kb.loader import fetch_live_kb
+from app.kb.prompt import build_kb_prompt_block
 from app.orchestration.document_flow import prepare_document_upload as _prepare_input  # shared prep logic
 from app.orchestration.workflow_generate_flow import (
     WorkflowGenerateResult,
@@ -67,6 +70,8 @@ async def run_workflow_document_flow(
             errors=[prepared.error],
         )
 
+    kb_snapshot = await fetch_live_kb(catalog=KbCatalog.workflow)
+    scope_text = (instruction or "") + " " + (prepared.extracted_text or "")
     system_prompt = get_workflow_system_prompt()
 
     if prepared.extracted_text is not None:
@@ -88,6 +93,10 @@ async def run_workflow_document_flow(
         user_prompt = build_workflow_doc_prompt(instruction)
         attachments = [prepared.attachment]
 
+    kb_block = build_kb_prompt_block(kb_snapshot, scope_text, mode="document")
+    if kb_block:
+        user_prompt = f"{user_prompt}\n\n{kb_block}"
+
     # --- First LLM call ---------------------------------------------------
     try:
         raw = await provider.generate(
@@ -99,7 +108,12 @@ async def run_workflow_document_flow(
             errors=[f"LLM call failed: {exc}"],
         )
 
-    outcome = _parse_and_validate_workflow(raw, wants_flat=True)
+    outcome = _parse_and_validate_workflow(
+        raw,
+        wants_flat=True,
+        kb_snapshot=kb_snapshot,
+        user_text=scope_text,
+    )
     if outcome.ok:
         logger.info(
             "workflow_document_flow: SUCCESS on first call, total=%.1fs",
@@ -135,7 +149,12 @@ async def run_workflow_document_flow(
                 status=WorkflowGenerateStatus.FAILED,
                 errors=[f"LLM repair call failed: {exc}"],
             )
-        outcome = _parse_and_validate_workflow(last_raw, wants_flat=True)
+        outcome = _parse_and_validate_workflow(
+            last_raw,
+            wants_flat=True,
+            kb_snapshot=kb_snapshot,
+            user_text=scope_text,
+        )
         if outcome.ok:
             logger.info(
                 "workflow_document_flow: SUCCESS after %d repair(s), total=%.1fs",
@@ -201,6 +220,8 @@ async def run_workflow_document_flow_stream(
             yield ("done", result.form or {})
         return
 
+    kb_snapshot = await fetch_live_kb(catalog=KbCatalog.workflow)
+    scope_text = (instruction or "") + " " + (prepared.extracted_text or "")
     system_prompt = get_workflow_system_prompt()
 
     if prepared.extracted_text is not None:
@@ -222,6 +243,10 @@ async def run_workflow_document_flow_stream(
         user_prompt = build_workflow_doc_prompt(instruction)
         attachments = [prepared.attachment]
 
+    kb_block = build_kb_prompt_block(kb_snapshot, scope_text, mode="document")
+    if kb_block:
+        user_prompt = f"{user_prompt}\n\n{kb_block}"
+
     # --- First call: STREAM, accumulate full text -------------------------
     chunks: list[str] = []
     try:
@@ -235,7 +260,12 @@ async def run_workflow_document_flow_stream(
         return
 
     raw = "".join(chunks)
-    outcome = _parse_and_validate_workflow(raw, wants_flat=True)
+    outcome = _parse_and_validate_workflow(
+        raw,
+        wants_flat=True,
+        kb_snapshot=kb_snapshot,
+        user_text=scope_text,
+    )
     if outcome.ok:
         logger.info(
             "workflow_document_flow(stream): SUCCESS on first call, total=%.1fs",
@@ -263,7 +293,12 @@ async def run_workflow_document_flow_stream(
         except LLMError as exc:
             yield ("error", [f"LLM repair call failed: {exc}"])
             return
-        outcome = _parse_and_validate_workflow(last_raw, wants_flat=True)
+        outcome = _parse_and_validate_workflow(
+            last_raw,
+            wants_flat=True,
+            kb_snapshot=kb_snapshot,
+            user_text=scope_text,
+        )
         if outcome.ok:
             logger.info(
                 "workflow_document_flow(stream): SUCCESS after %d repair(s), "

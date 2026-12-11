@@ -980,11 +980,15 @@ def _finalize_document_result(
     base_form: dict[str, Any] | None,
 ) -> GenerateResult:
     """Return `generated` as-is (fresh canvas) or appended onto `base_form`."""
+    from app.core.form_merge import ensure_unique_field_ids
+
     if not generated:
         return GenerateResult(
             status=GenerateStatus.FAILED,
             errors=["Document generation produced no form."],
         )
+    generated, dedupe_warnings = ensure_unique_field_ids(generated)
+    warnings = warnings + dedupe_warnings
     if base_form is None:
         return GenerateResult(
             status=GenerateStatus.PROPOSAL,
@@ -995,10 +999,11 @@ def _finalize_document_result(
         merged, merge_warnings = merge_generated_sections(base_form, generated)
     except ValueError as exc:
         return GenerateResult(status=GenerateStatus.FAILED, errors=[str(exc)])
+    merged, dedupe_merged = ensure_unique_field_ids(merged)
     return GenerateResult(
         status=GenerateStatus.PROPOSAL,
         form=merged,
-        warnings=warnings + merge_warnings,
+        warnings=warnings + merge_warnings + dedupe_merged,
     )
 
 

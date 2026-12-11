@@ -6,7 +6,10 @@ import json
 import re
 from typing import Any
 
+from app.kb.catalog import KbCatalog
 from app.kb.schemas import KbCreateInput, KbEntryInput, KbKind, KbUpdateInput
+from app.prompts import constants as citizen_constants
+from app.prompts.workflow_constants import WORKFLOW_FIELD_TYPES
 
 KEY_PATTERN = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$")
 
@@ -24,7 +27,18 @@ def validate_key(key: str) -> list[str]:
     return errors
 
 
-def _validate_payload(kind: KbKind, payload: dict[str, Any] | None) -> list[str]:
+def _allowed_template_types(catalog: KbCatalog) -> frozenset[str]:
+    if catalog is KbCatalog.workflow:
+        return frozenset(WORKFLOW_FIELD_TYPES)
+    return frozenset(citizen_constants.ALLOWED_FIELD_TYPES)
+
+
+def _validate_payload(
+    kind: KbKind,
+    payload: dict[str, Any] | None,
+    *,
+    catalog: KbCatalog = KbCatalog.form,
+) -> list[str]:
     if kind == KbKind.policy:
         return []
     if payload is None:
@@ -40,6 +54,10 @@ def _validate_payload(kind: KbKind, payload: dict[str, Any] | None) -> list[str]
         field_type = payload.get("type")
         if not isinstance(field_type, str) or not field_type.strip():
             return ['Field template needs a "type" (e.g. "pincode")']
+        if field_type.strip() not in _allowed_template_types(catalog):
+            return [
+                f'Type "{field_type}" is not valid for catalog "{catalog.value}"'
+            ]
     if kind == KbKind.recommendation:
         return _validate_recommendation_payload(payload)
     if kind == KbKind.bundle:
@@ -134,11 +152,11 @@ def validate_create(inp: KbCreateInput) -> list[str]:
         inp.body.strip()
     ) < 20:
         errors.append("Guidance text is required (at least 20 characters)")
-    errors.extend(_validate_payload(inp.kind, inp.payload))
+    errors.extend(_validate_payload(inp.kind, inp.payload, catalog=inp.catalog))
     return errors
 
 
-def validate_update(inp: KbUpdateInput) -> list[str]:
+def validate_update(inp: KbUpdateInput, *, catalog: KbCatalog = KbCatalog.form) -> list[str]:
     errors: list[str] = []
     if not inp.title.strip():
         errors.append("Title is required")
@@ -148,7 +166,7 @@ def validate_update(inp: KbUpdateInput) -> list[str]:
         inp.body.strip()
     ) < 20:
         errors.append("Guidance text is required (at least 20 characters)")
-    errors.extend(_validate_payload(inp.kind, inp.payload))
+    errors.extend(_validate_payload(inp.kind, inp.payload, catalog=catalog))
     return errors
 
 

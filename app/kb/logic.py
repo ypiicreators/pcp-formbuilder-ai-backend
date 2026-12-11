@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.kb.catalog import doc_catalog
 from app.kb.schemas import (
     KbAppliesTo,
+    KbCatalog,
     KbChangeType,
     KbEntry,
     KbEntryVersion,
@@ -66,6 +68,7 @@ def snap(rec: dict[str, Any]) -> KbEntryVersion:
 def to_entry(rec: dict[str, Any]) -> KbEntry:
     return KbEntry(
         key=rec["key"],
+        catalog=KbCatalog(doc_catalog(rec).value),
         kind=KbKind(rec["kind"]),
         title=rec["title"],
         body=rec["body"],
@@ -82,8 +85,10 @@ def to_entry(rec: dict[str, Any]) -> KbEntry:
 
 def to_release(rel: dict[str, Any], *, is_current: bool) -> KbRelease:
     live_set = rel.get("liveSet") or {}
+    cat = rel.get("catalog") or KbCatalog.form.value
     return KbRelease(
         id=rel["id"],
+        catalog=KbCatalog(cat),
         number=rel["number"],
         note=rel["note"],
         publishedBy=rel["publishedBy"],

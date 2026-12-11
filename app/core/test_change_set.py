@@ -118,6 +118,58 @@ def test_set_prop_merges_partial_api_config():
     assert cfg["lock_filled_fields_conditional"] == "field_a,field_b"
 
 
+def test_set_column_prop_merges_payload_mapping_apiparams():
+    form = {
+        "sections": [
+            {
+                "id": "s1",
+                "title": {"en": "S"},
+                "fields": [
+                    {
+                        "id": "stamp_details",
+                        "type": "table",
+                        "columns": [
+                            {
+                                "id": "Verify_Stamp_trigger",
+                                "type": "_api_trigger",
+                                "api_config": {
+                                    "endpoint": "api/x",
+                                    "payload_mapping": {
+                                        "OrgId": 1,
+                                        "ApiParams": {"service_id": 270},
+                                    },
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    parsed = parse_change_set(
+        [
+            {
+                "op": "setColumnProp",
+                "tableId": "stamp_details",
+                "fieldId": "Verify_Stamp_trigger",
+                "property": "api_config",
+                "value": {
+                    "payload_mapping": {"ApiParams": {"Fees": "Denomination "}},
+                },
+            }
+        ]
+    )
+    assert parsed.ok, parsed.errors
+    applied = apply_change_set(form, parsed.ops)
+    assert applied.ok, applied.errors
+    mapping = applied.form["sections"][0]["fields"][0]["columns"][0]["api_config"][
+        "payload_mapping"
+    ]
+    assert mapping["OrgId"] == 1
+    assert mapping["ApiParams"]["service_id"] == 270
+    assert mapping["ApiParams"]["Fees"] == "Denomination "
+
+
 def test_auto_fill_mapping_appends_conditional_lock_ids():
     form = {
         "sections": [

@@ -431,6 +431,11 @@ def _parse_and_validate(
         form, bind_warnings = bind_kb_to_form(form, kb_snapshot, user_text)
         kb_warnings.extend(bind_warnings)
 
+    from app.core.form_merge import ensure_unique_field_ids
+
+    form, dedupe_warnings = ensure_unique_field_ids(form)
+    kb_warnings.extend(dedupe_warnings)
+
     result = validate_form(form)
     if not result.ok:
         return _Outcome(ok=False, errors=result.error_messages())

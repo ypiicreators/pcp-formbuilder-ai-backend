@@ -24,6 +24,7 @@ from app.kb.beneficiary_blocks import (
     beneficiary_details_section,
     beneficiary_ekyc_section,
 )
+from app.kb.catalog import KbCatalog
 from app.kb.schemas import KbAppliesTo, KbCreateInput, KbKind
 
 _GEO_URL = "api/um/GeoUnit/GetGeoUnitDList"
@@ -868,7 +869,7 @@ async def install(dry_run: bool = False) -> dict[str, list[str]]:
         db = mongo.get_db()
         await repo.ensure_indexes(db)
         for entry in CORE_PACK:
-            if await repo.get_entry(db, entry.key):
+            if await repo.get_entry(db, entry.key, KbCatalog.form):
                 result["skipped"].append(entry.key)
                 continue
             await service.create_entry(db, entry, actor="core-pack")
@@ -904,15 +905,17 @@ async def upsert_and_publish_keys(
         pending: list[str] = []
         for key in keys:
             spec = by_key[key]
-            existing = await repo.get_entry(db, key)
+            existing = await repo.get_entry(db, key, KbCatalog.form)
             if not existing:
                 await service.create_entry(db, spec, actor="core-pack")
                 result["created"].append(key)
                 pending.append(key)
                 continue
             if existing.get("archived"):
-                await service.set_archived(db, key, False, actor="core-pack")
-                existing = await repo.get_entry(db, key)
+                await service.set_archived(
+                    db, key, False, catalog=KbCatalog.form, actor="core-pack"
+                )
+                existing = await repo.get_entry(db, key, KbCatalog.form)
             inp = KbUpdateInput(
                 kind=spec.kind,
                 title=spec.title,
@@ -922,7 +925,9 @@ async def upsert_and_publish_keys(
                 expectedVersion=int(existing["version"]),
             )
             before = int(existing["version"])
-            saved = await service.update_entry(db, key, inp, actor="core-pack")
+            saved = await service.update_entry(
+                db, key, inp, catalog=KbCatalog.form, actor="core-pack"
+            )
             if saved.version != before:
                 result["updated"].append(key)
             else:
