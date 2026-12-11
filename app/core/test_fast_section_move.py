@@ -109,3 +109,49 @@ def test_should_be_placed_at_top_prompt():
         "documents",
     ]
     assert [f["id"] for f in updated["sections"][0]["fields"]] == ["aadhaar"]
+
+
+def test_natural_phrasing_on_the_top_and_in_the_form():
+    form = {
+        "sections": [
+            {
+                "id": "payment_details",
+                "title": {"en": "Payment Details"},
+                "fields": [{"id": "a", "type": "text"}],
+            },
+            {
+                "id": "beneficiary_ekyc",
+                "title": {
+                    "en": "Applicant's eKYC (Recommended for faster processing)"
+                },
+                "fields": [
+                    {
+                        "id": "beneficiary_aadhaar_ekyc",
+                        "type": "beneficiary_aadhaar_ekyc",
+                    }
+                ],
+            },
+            {
+                "id": "applicant_details",
+                "title": {"en": "Applicant / Beneficiary Details"},
+                "fields": [{"id": "b", "type": "text"}],
+            },
+        ]
+    }
+    prompts = [
+        "place the applicant's ekyc section on the top",
+        "beneficiary_ekyc move this section on the top",
+        (
+            "Applicant's eKYC (Recommended for faster processing) this section "
+            "should be placed at the top in the form"
+        ),
+        (
+            "Applicant\u2019s eKYC (Recommended for faster processing) this section "
+            "should be placed at the top in the form"
+        ),
+    ]
+    for msg in prompts:
+        out = try_apply_section_move(form, msg)
+        assert out is not None, msg
+        updated, _ = out
+        assert [s["id"] for s in updated["sections"]][0] == "beneficiary_ekyc", msg

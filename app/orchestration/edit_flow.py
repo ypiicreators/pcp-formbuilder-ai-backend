@@ -142,6 +142,33 @@ async def run_edit_flow(
     if max_repair_attempts is None:
         max_repair_attempts = settings.max_repair_attempts
 
+    # Reorder / pasted-section updates must run before KB bundle insertion.
+    # Prompts that mention "Applicant eKYC" otherwise match the eKYC KB policy and
+    # never reach the zero-LLM moveSection path.
+    if settings.edit_deterministic_fast_path:
+        pasted = try_apply_pasted_section_update(form, instruction)
+        if pasted is not None:
+            updated_form, paste_warnings = pasted
+            logger.info("edit_flow: replaced pasted section (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                paste_warnings,
+                "compact_full_form:paste_section",
+            )
+
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        section_out = try_apply_section_move(form, instruction)
+        if section_out is not None:
+            updated_form, section_warnings = section_out
+            logger.info("edit_flow: moved whole section (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                section_warnings,
+                "compact_full_form:section_move",
+            )
+
     # Canonical address / beneficiary sections come from published KB bundles —
     # never wait on a change-set LLM call (those payloads truncate at max_tokens).
     want_address = instruction_asks_for_address_sections(instruction)
@@ -222,32 +249,6 @@ async def run_edit_flow(
             level,
             kb_snapshot=kb_snapshot,
         )
-
-    # --- 0. Pasted full-section JSON (LLM change-sets cannot replace 40+ fields)
-    if settings.edit_deterministic_fast_path:
-        pasted = try_apply_pasted_section_update(form, instruction)
-        if pasted is not None:
-            updated_form, paste_warnings = pasted
-            logger.info("edit_flow: replaced pasted section (0 LLM tokens)")
-            return _finalize(
-                form,
-                updated_form,
-                paste_warnings,
-                "compact_full_form:paste_section",
-            )
-
-    # --- 0b. Whole-section reorder (no LLM when the prompt is unambiguous) --
-    if settings.edit_deterministic_fast_path and not target_field_ids:
-        section_out = try_apply_section_move(form, instruction)
-        if section_out is not None:
-            updated_form, section_warnings = section_out
-            logger.info("edit_flow: moved whole section (0 LLM tokens)")
-            return _finalize(
-                form,
-                updated_form,
-                section_warnings,
-                "compact_full_form:section_move",
-            )
 
     # --- 1. Context selection (deterministic) -----------------------------
     if target_field_ids:

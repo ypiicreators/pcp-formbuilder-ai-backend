@@ -380,6 +380,13 @@ def requested_beneficiary_section_ids(instruction: str | None) -> list[str]:
     text = (instruction or "").strip()
     if not text:
         return []
+    from app.core.fast_edit import looks_like_section_reorder
+
+    adding = bool(
+        re.search(r"\b(add|insert|create|include|new|build)\b", text, re.IGNORECASE)
+    )
+    if looks_like_section_reorder(text) and not adding:
+        return []
     want_details = bool(_DETAILS_RE.search(text))
     want_ekyc = bool(_EKYC_RE.search(text))
     ids: list[str] = []

@@ -49,6 +49,15 @@ def test_user_prompt_matches_beneficiary_insert():
     assert not instruction_asks_for_beneficiary_sections("make mobile number required")
 
 
+def test_ekyc_reorder_prompt_does_not_trigger_kb_insert():
+    msg = (
+        "Applicant's eKYC (Recommended for faster processing) this section "
+        "should be placed at the top in the form"
+    )
+    assert requested_beneficiary_section_ids(msg) == []
+    assert not instruction_asks_for_beneficiary_sections(msg)
+
+
 def test_beneficiary_bundle_and_policy_validate():
     policy = next(p for p in POLICIES if p.key == BENEFICIARY_POLICY_KEY)
     bundle = next(b for b in BUNDLES if b.key == BENEFICIARY_BUNDLE_KEY)

@@ -203,27 +203,43 @@ _SECTION_MOVE_REL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TOP_END = r"(?:top|start|beginning)"
+_BOTTOM_END = r"(?:bottom|end)"
+_PLACE_TO_END = rf"(?:to|at|on)\s+(?:the\s+)?(?P<end>{_TOP_END}|{_BOTTOM_END})"
+_FORM_TAIL = r"(?:\s+(?:in|of)\s+the\s+form)?\s*[.!?]?\s*$"
+
 _SECTION_MOVE_END_RE = re.compile(
     r"^\s*(?:please\s+|kindly\s+)?"
     r"(?:move|put|place|shift)\s+"
     r"(?:the\s+)?(?:entire\s+)?(?:whole\s+)?"
     r"(?:section\s+)?"
     r"(?P<src>.+?)\s+"
-    r"(?:to|at)\s+(?:the\s+)?"
-    r"(?P<end>top|start|beginning|bottom|end)\s*[.!?]?\s*$",
+    + _PLACE_TO_END
+    + _FORM_TAIL,
     re.IGNORECASE,
 )
 
-# "Applicant’s eKYC (...) section should be placed at top"
+# "beneficiary_ekyc move this section on the top"
+_SECTION_MOVE_ID_FIRST_RE = re.compile(
+    r"^\s*(?P<src>[a-z][a-z0-9_]+)\s+"
+    r"(?:please\s+|kindly\s+)?"
+    r"(?:move|put|place|shift)\s+"
+    r"(?:this\s+)?(?:the\s+)?(?:entire\s+)?(?:whole\s+)?(?:section\s+)?"
+    + _PLACE_TO_END
+    + _FORM_TAIL,
+    re.IGNORECASE,
+)
+
+# "Applicant’s eKYC (...) [this] section should be placed at the top in the form"
 _SECTION_MOVE_SHOULD_RE = re.compile(
     r"^\s*(?:please\s+|kindly\s+)?"
     r"(?:the\s+)?"
     r"(?P<src>.+?)\s+"
-    r"(?:section\s+)?"
+    r"(?:this\s+)?(?:section\s+)?"
     r"(?:should|must|needs?\s+to|has\s+to)\s+(?:be\s+)?"
     r"(?:placed|moved|put|shifted)\s+"
-    r"(?:at|to)\s+(?:the\s+)?"
-    r"(?P<end>top|start|beginning|bottom|end)\s*[.!?]?\s*$",
+    + _PLACE_TO_END
+    + _FORM_TAIL,
     re.IGNORECASE,
 )
 
@@ -235,6 +251,7 @@ def looks_like_section_reorder(instruction: str) -> bool:
     if (
         _SECTION_MOVE_REL_RE.match(cleaned)
         or _SECTION_MOVE_END_RE.match(cleaned)
+        or _SECTION_MOVE_ID_FIRST_RE.match(cleaned)
         or _SECTION_MOVE_SHOULD_RE.match(cleaned)
     ):
         return True
@@ -268,6 +285,7 @@ def _resolve_section_id(form: dict[str, Any], name: str) -> str | None:
         flags=re.I,
     )
     raw = re.sub(r"\s+section\s*$", "", raw, flags=re.I).strip()
+    raw = re.sub(r"\s+\bthis\b\s*$", "", raw, flags=re.I).strip()
     if not raw:
         return None
     sections = [s for s in (form.get("sections") or []) if isinstance(s, dict) and s.get("id")]
@@ -300,12 +318,108 @@ def _resolve_section_id(form: dict[str, Any], name: str) -> str | None:
     return None
 
 
+def _strip_section_move_tail(text: str) -> str:
+    return re.sub(
+        r"\s+(?:in|of)\s+the\s+form\s*[.!?]?\s*$",
+        "",
+        (text or "").strip(),
+        flags=re.I,
+    )
+
+
+def _infer_section_placement(text: str) -> str | None:
+    """Return 'top' or 'bottom' when the instruction names form start/end."""
+    if re.search(
+        rf"\b(?:to|at|on)\s+(?:the\s+)?{_TOP_END}\b",
+        text,
+        re.I,
+    ) or re.search(
+        rf"\b{_TOP_END}\s+of\s+(?:the\s+)?form\b",
+        text,
+        re.I,
+    ):
+        return "top"
+    if re.search(
+        rf"\b(?:to|at|on)\s+(?:the\s+)?{_BOTTOM_END}\b",
+        text,
+        re.I,
+    ) or re.search(
+        rf"\b{_BOTTOM_END}\s+of\s+(?:the\s+)?form\b",
+        text,
+        re.I,
+    ):
+        return "bottom"
+    return None
+
+
+def _guess_section_from_instruction(
+    form: dict[str, Any], instruction: str
+) -> str | None:
+    """Pick the section whose title or id best matches the instruction text."""
+    needle = _norm_section_key(instruction)
+    if not needle:
+        return None
+    sections = [
+        s for s in (form.get("sections") or []) if isinstance(s, dict) and s.get("id")
+    ]
+    if not sections:
+        return None
+    best_id: str | None = None
+    best_len = 0
+    for sec in sections:
+        sid = str(sec["id"])
+        title = _norm_section_key(_section_title_en(sec))
+        sid_key = _norm_section_key(sid.replace("_", " "))
+        for key in (title, sid_key):
+            if not key or len(key) < 4:
+                continue
+            if key in needle and len(key) > best_len:
+                best_id = sid
+                best_len = len(key)
+        if sid.lower() in needle.replace(" ", "_") or sid.replace("_", " ") in needle:
+            if len(sid) > best_len:
+                best_id = sid
+                best_len = len(sid)
+    return best_id
+
+
+def _ops_for_section_placement(
+    form: dict[str, Any],
+    src: str,
+    place: str,
+) -> list[Op] | None:
+    sections = [
+        str(s["id"])
+        for s in (form.get("sections") or [])
+        if isinstance(s, dict) and s.get("id")
+    ]
+    if not src or src not in sections or len(sections) < 2:
+        return None
+    others = [sid for sid in sections if sid != src]
+    if place in ("top", "start", "beginning"):
+        return [
+            Op(
+                type=OpType.MOVE_SECTION,
+                section_id=src,
+                before_section_id=others[0],
+            )
+        ]
+    return [
+        Op(
+            type=OpType.MOVE_SECTION,
+            section_id=src,
+            after_section_id=others[-1],
+        )
+    ]
+
+
 def try_build_section_move_ops(
     form: dict[str, Any],
     instruction: str,
 ) -> list[Op] | None:
     cleaned = _clean_instruction(instruction)
-    if not cleaned or len(cleaned) > 220:
+    cleaned = _strip_section_move_tail(cleaned)
+    if not cleaned or len(cleaned) > 400:
         return None
     if ";" in cleaned or "\n" in cleaned:
         return None
@@ -333,36 +447,22 @@ def try_build_section_move_ops(
             )
         ]
 
-    end = _SECTION_MOVE_END_RE.match(cleaned) or _SECTION_MOVE_SHOULD_RE.match(
-        cleaned
+    end = (
+        _SECTION_MOVE_END_RE.match(cleaned)
+        or _SECTION_MOVE_ID_FIRST_RE.match(cleaned)
+        or _SECTION_MOVE_SHOULD_RE.match(cleaned)
     )
-    if not end:
-        return None
-    src = _resolve_section_id(form, end.group("src"))
-    sections = [
-        str(s["id"])
-        for s in (form.get("sections") or [])
-        if isinstance(s, dict) and s.get("id")
-    ]
-    if not src or src not in sections or len(sections) < 2:
-        return None
-    others = [sid for sid in sections if sid != src]
-    place = end.group("end").lower()
-    if place in ("top", "start", "beginning"):
-        return [
-            Op(
-                type=OpType.MOVE_SECTION,
-                section_id=src,
-                before_section_id=others[0],
-            )
-        ]
-    return [
-        Op(
-            type=OpType.MOVE_SECTION,
-            section_id=src,
-            after_section_id=others[-1],
-        )
-    ]
+    if end:
+        src = _resolve_section_id(form, end.group("src"))
+        return _ops_for_section_placement(form, src or "", end.group("end").lower())
+
+    if looks_like_section_reorder(cleaned):
+        place = _infer_section_placement(cleaned)
+        src = _guess_section_from_instruction(form, cleaned)
+        if place and src:
+            return _ops_for_section_placement(form, src, place)
+
+    return None
 
 
 def try_apply_section_move(
