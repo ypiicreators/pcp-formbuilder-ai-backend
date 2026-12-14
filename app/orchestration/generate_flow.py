@@ -46,6 +46,8 @@ from app.kb.beneficiary_blocks import (
     NAME_PAIR_SECTION_ID,
     applicant_name_pair_section,
     beneficiary_bundle_key_from_kb,
+    demographic_gender_age_dob_section,
+    prompt_is_name_plus_demographic_pack,
     requested_applicant_name_pair,
     requested_beneficiary_section_ids,
 )
@@ -84,12 +86,15 @@ _KB_SECTION_IDS = frozenset(
 )
 
 _REMAINDER_INSTRUCTION = """
-The server already inserted canonical Knowledge Base sections. Emit ONLY
-additional sections for the rest of the requirement. Do NOT emit address, geo,
+The server already inserted canonical Knowledge Base sections (listed FIRST in the
+final form). Emit ONLY additional sections for the rest of the requirement, in the
+order the admin described them after those KB sections. Do NOT emit address, geo,
 applicant name (applicant_name / applicant_name_pa), applicant_details, or
-beneficiary_ekyc. When you add English/Punjabi pairs: enable transliteration
-on the ENGLISH field and set transliterationField to the Punjabi field id.
-Do not enable transliteration on the Punjabi field.
+beneficiary_ekyc. For date of birth use type "date" with id date_of_birth; age
+must be type "calculated" with formula calculateAge(date_of_birth) — never use
+live_capture or beneficiary_photo for DOB. When you add English/Punjabi pairs:
+enable transliteration on the ENGLISH field and set transliterationField to the
+Punjabi field id. Do not enable transliteration on the Punjabi field.
 """
 
 
@@ -316,6 +321,34 @@ async def run_generate_flow(
         max_repair_attempts = get_settings().max_repair_attempts
 
     kb_snapshot = await fetch_live_kb()
+
+    if prompt_is_name_plus_demographic_pack(description):
+        form = {
+            "sections": [
+                applicant_name_pair_section(),
+                demographic_gender_age_dob_section(),
+            ]
+        }
+        ensure_form_l1_defaults(form)
+        outcome = validate_form(form)
+        if not outcome.ok:
+            return GenerateResult(
+                status=GenerateStatus.FAILED,
+                errors=outcome.error_messages(),
+                kb_snapshot=kb_snapshot,
+            )
+        logger.info(
+            "generate_flow: applicant name + demographic pack (0 LLM tokens)"
+        )
+        return GenerateResult(
+            status=GenerateStatus.PROPOSAL,
+            form=form,
+            warnings=[
+                "Inserted Applicant Name and Demographic Details from the Knowledge Base."
+            ],
+            kb_snapshot=kb_snapshot,
+        )
+
     addr_ids = requested_address_section_ids(description)
     ben_ids = requested_beneficiary_section_ids(description)
     kb_form, kb_warnings, kb_missing = _apply_kb_bundles(
@@ -370,9 +403,9 @@ async def run_generate_flow(
                 kb_snapshot=kb_snapshot,
             )
         merged = {
-            "sections": extra_sections + list(kb_form.get("sections") or []),
-            "crossFieldValidators": list(extra.get("crossFieldValidators") or [])
-            + list(kb_form.get("crossFieldValidators") or []),
+            "sections": list(kb_form.get("sections") or []) + extra_sections,
+            "crossFieldValidators": list(kb_form.get("crossFieldValidators") or [])
+            + list(extra.get("crossFieldValidators") or []),
         }
         ensure_form_l1_defaults(merged)
         logger.info(

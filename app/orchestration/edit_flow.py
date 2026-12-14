@@ -51,8 +51,13 @@ from app.core.context_selector import (
     select_context,
     select_context_for_ids,
 )
+from app.core.additive_sections import try_apply_additive_sections_via_generate
 from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
 from app.core.paste_section import try_apply_pasted_section_update
+from app.core.add_calculated_age import try_apply_add_calculated_age_field
+from app.core.cross_field_validators import try_apply_cross_field_validators_edit
+from app.core.pa_translation import try_apply_pa_labels_edit
+from app.core.split_field_groups import try_apply_split_field_groups
 from app.core.table_api_payload import try_apply_table_api_payload_update
 from app.kb.address_blocks import (
     address_bundle_key_from_kb,
@@ -171,6 +176,18 @@ async def run_edit_flow(
             )
 
     if settings.edit_deterministic_fast_path:
+        split_out = try_apply_split_field_groups(form, instruction)
+        if split_out is not None:
+            updated_form, split_warnings = split_out
+            logger.info("edit_flow: split field groups into sections (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                split_warnings,
+                "compact_full_form:split_field_groups",
+            )
+
+    if settings.edit_deterministic_fast_path:
         payload_out = try_apply_table_api_payload_update(form, instruction)
         if payload_out is not None:
             updated_form, payload_warnings = payload_out
@@ -180,6 +197,60 @@ async def run_edit_flow(
                 updated_form,
                 payload_warnings,
                 "compact_full_form:table_api_payload",
+            )
+
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        cfv_out = try_apply_cross_field_validators_edit(form, instruction)
+        if cfv_out is not None:
+            updated_form, cfv_warnings = cfv_out
+            logger.info("edit_flow: crossFieldValidators updated (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                cfv_warnings,
+                "compact_full_form:cross_field_validators",
+            )
+
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        age_out = try_apply_add_calculated_age_field(form, instruction)
+        if age_out is not None:
+            updated_form, age_warnings = age_out
+            logger.info("edit_flow: calculated age field added (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                age_warnings,
+                "compact_full_form:calculated_age",
+            )
+
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        pa_out = await try_apply_pa_labels_edit(form, instruction, fast_provider)
+        if pa_out is not None:
+            updated_form, pa_warnings = pa_out
+            logger.info("edit_flow: punjabi labels fill (fast path, Haiku only)")
+            return _finalize(
+                form,
+                updated_form,
+                pa_warnings,
+                "compact_full_form:pa_labels",
+            )
+
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        add_out = await try_apply_additive_sections_via_generate(
+            form,
+            instruction,
+            provider,
+            fast_provider,
+        )
+        if add_out is not None:
+            updated_form, add_warnings = add_out
+            logger.info("edit_flow: additive sections via generate (large form)")
+            return _finalize(
+                form,
+                updated_form,
+                add_warnings,
+                "compact_full_form:additive_generate",
+                kb_snapshot=await fetch_live_kb(),
             )
 
     # Canonical address / beneficiary sections come from published KB bundles —

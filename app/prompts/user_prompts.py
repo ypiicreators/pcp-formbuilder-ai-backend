@@ -66,19 +66,27 @@ def build_nl_prompt(description: str) -> str:
 MODE: generate_from_description
 
 Create a Form Builder configuration for the following requirement. Infer sensible
-field types, validations, and options. Use "en" labels (add "pa" only if the
-requirement provides Punjabi text).
+field types, validations, and options. For every user-facing label, title,
+placeholder, helpText, and static option label, use LocalizedText with both "en"
+(English) and "pa" (Punjabi in Gurmukhi script). Translate sensible English UI
+copy to Gurmukhi; keep proper nouns and codes as appropriate.
 
 Emit COMPACT valid JSON: only the sections and fields named in the requirement.
-Omit empty "pa"/"hi", omit false/empty optional keys, omit unused FEATURE CONTRACT
+Omit empty "hi", omit false/empty optional keys, omit unused FEATURE CONTRACT
 properties. Do not invent extra sections. The server fills structural defaults
-(labels, empty locale keys, stub options) after parse — still emit real field
-types, stable ids, and real select/radio/checkbox options when the requirement
-names them (e.g. Male/Female for Gender).
+after parse — still emit real field types, stable ids, and real select/radio/checkbox
+options when the requirement names them (e.g. Male/Female for Gender).
+
+Section order: emit sections in the same order the requirement lists them (first
+mentioned section appears first in the sections array).
 
 English/Punjabi pairs: ids applicant_name + applicant_name_pa (or <id> + <id>_pa).
 Enable transliteration on the ENGLISH field only; transliterationField is the
 Punjabi field id. Do not enable transliteration on the Punjabi field.
+
+Date of birth: type "date", id date_of_birth, format DD/MM/YYYY. Age: type
+"calculated", formula calculateAge(date_of_birth). Do not use live_capture or
+beneficiary_photo for date of birth.
 
 If the requirement asks for a total / sum of a specific table column (e.g.
 income), that column MUST be type "number" with "showTotal": true. Do not set
@@ -276,6 +284,17 @@ Apply the requested changes specifically to the target field(s) listed above. Do
             "lock_filled", "lookup", "endpoint", "api",
         )
     )
+    has_cross_field = any(
+        k in hay
+        for k in (
+            "crossfieldvalidators",
+            "cross field validator",
+            "cross-field validator",
+            "cross field rule",
+            "addcrossfieldvalidator",
+            "clearcrossfieldvalidators",
+        )
+    )
     has_advanced = any(
         k in hay
         for k in (
@@ -298,6 +317,14 @@ Apply the requested changes specifically to the target field(s) listed above. Do
         '  { "op": "moveField",       "fieldId": "<id>", "afterFieldId": "<existing_id>" } // or "sectionId": "<section_id>"',
         '  { "op": "moveSection",     "sectionId": "<section_id>", "afterSectionId": "<other_section_id>" } // or "beforeSectionId"',
     ]
+    if has_cross_field:
+        ops_lines.extend(
+            [
+                '  { "op": "addCrossFieldValidator", "value": { "id": "<rule_id>", "type": "custom", "expression": "<bool expression over field ids>", "errorMessage": { "en": "<text>", "pa": "<text>" } } },',
+                '  { "op": "removeCrossFieldValidator", "validatorId": "<rule_id>" },',
+                '  { "op": "clearCrossFieldValidators" },',
+            ]
+        )
     if has_table:
         ops_lines.extend(
             [
@@ -311,6 +338,14 @@ Apply the requested changes specifically to the target field(s) listed above. Do
     ops_block = "[\n" + "\n".join(ops_lines) + "\n]"
 
     extra_rules: list[str] = []
+    if has_cross_field:
+        extra_rules.append(
+            "- crossFieldValidators live on the FORM ROOT (see crossFieldValidators in "
+            "COMPACT VIEW). Expression true = validation error. Use addCrossFieldValidator "
+            "to append/update a rule; clearCrossFieldValidators or removeCrossFieldValidator "
+            "to delete. Do NOT removeField for cross-field rules; do NOT strip visibleWhen "
+            "unless asked."
+        )
     if has_advanced:
         extra_rules.append(
             '- Show/hide a SECTION: setSectionProp "visibleWhen" on sectionId; '

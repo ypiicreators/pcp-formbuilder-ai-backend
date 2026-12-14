@@ -121,6 +121,15 @@ class Settings(BaseSettings):
     # extras should be a follow-up edit. Set true to restore same-request delta.
     doc_spec_llm_delta_on_upload: bool = False
 
+    # After generate/edit/document, fill empty label.pa / title.pa / etc. via Haiku (Gurmukhi).
+    auto_fill_pa_translations: bool = True
+    # When false, chat edits skip post-pass PA fill unless the prompt asks for Punjabi labels.
+    auto_fill_pa_on_edit: bool = False
+    pa_translation_cache_ttl_seconds: float = 86400.0
+    pa_translation_batch_size: int = 80
+    pa_translation_max_tokens: int = 8192
+    pa_translation_parallel_batches: int = 4
+
     # How many spec sections are generated at the same time in the section-by-section
     # fallback (only used when doc_spec_section_fallback is true).
     doc_spec_section_concurrency: int = 4

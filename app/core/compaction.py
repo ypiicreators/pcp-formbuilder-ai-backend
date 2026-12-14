@@ -81,6 +81,23 @@ def compact_form(form: dict[str, Any]) -> dict[str, Any]:
     if isinstance(form.get("jurisdiction"), dict):
         out["jurisdiction"] = form["jurisdiction"]
 
+    cfv = form.get("crossFieldValidators")
+    if isinstance(cfv, list) and cfv:
+        compact_cfv: list[dict[str, Any]] = []
+        for row in cfv:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            item: dict[str, Any] = {
+                "id": row.get("id"),
+                "expression": row.get("expression"),
+            }
+            err = row.get("errorMessage")
+            if isinstance(err, dict) and err.get("en"):
+                item["errorMessage"] = {"en": err.get("en")}
+            compact_cfv.append(item)
+        if compact_cfv:
+            out["crossFieldValidators"] = compact_cfv
+
     sections_out: list[dict[str, Any]] = []
     for section in form.get("sections", []):
         if not isinstance(section, dict):

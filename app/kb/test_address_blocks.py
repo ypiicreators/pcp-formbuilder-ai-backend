@@ -56,6 +56,13 @@ def test_user_prompt_matches_address_insert():
     assert not instruction_asks_for_address_sections(
         "create a section with applicant name english and punjabi"
     )
+    assert not instruction_asks_for_address_sections(
+        "please take permanent Address and correspondence address in separate section"
+    )
+    assert not instruction_asks_for_address_sections(
+        "Please take the Individual section for the Permanent Address and "
+        "Correspondence Address in this JSON"
+    )
 
 
 def test_address_bundle_and_policy_validate():

@@ -340,6 +340,11 @@ def resolve_target(index: FormIndex, prompt: str) -> Resolution:
     if looks_like_structural_add(prompt):
         return Resolution(outcome=Outcome.NONE)
 
+    from app.core.cross_field_validators import looks_like_cross_field_validator_prompt
+
+    if looks_like_cross_field_validator_prompt(prompt):
+        return Resolution(outcome=Outcome.NONE)
+
     target_clause = extract_target_clause(prompt)
     id_hits = _exact_id_hits(index, target_clause) if target_clause else []
     if not id_hits and target_clause == (prompt or "").strip():

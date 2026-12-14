@@ -491,14 +491,30 @@ _OTHER_FORM_INTENT_RE = re.compile(
 )
 
 
+def looks_like_split_existing_addresses(instruction: str | None) -> bool:
+    """True when the admin wants existing address fields moved into two sections.
+
+    Distinct from adding canonical KB address sections (add/create/insert/new).
+    """
+    from app.core.split_field_groups import looks_like_split_existing_groups
+
+    text = (instruction or "").strip()
+    if not looks_like_split_existing_groups(text):
+        return False
+    return bool(_PERMANENT_RE.search(text) or _CORRESPONDENCE_RE.search(text))
+
+
 def requested_address_section_ids(instruction: str | None) -> list[str]:
     """Which KB address sections the prompt is asking to add, in insert order.
 
     Generic phrasing such as "address details" / "add address" maps to the
     permanent-address field sequence. Correspondence is added only when named.
+    Split/separate of fields already on the form is not a KB insert.
     """
     text = (instruction or "").strip()
     if not text:
+        return []
+    if looks_like_split_existing_addresses(text):
         return []
     want_corr = bool(_CORRESPONDENCE_RE.search(text))
     want_perm_word = bool(_PERMANENT_RE.search(text))

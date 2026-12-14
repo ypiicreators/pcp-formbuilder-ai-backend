@@ -30,6 +30,10 @@ from fastapi.responses import StreamingResponse
 from app.config import get_settings
 from app.core.doc_trace import begin_trace, log_summary
 from app.core.generate_prompt_gate import assess_generate_prompt_sufficiency
+from app.core.pa_translation import (
+    fill_missing_pa_translations,
+    instruction_is_pa_fill_only,
+)
 from app.db import mongo
 from app.kb.loader import fetch_live_kb
 from app.kb.recommendations import (
@@ -52,6 +56,7 @@ from app.models.schemas import (
     WorkflowAssistRequest,
 )
 from app.orchestration.document_flow import (
+    UploadPart,
     run_document_flow,
     run_document_flow_stream,
 )
@@ -158,6 +163,46 @@ async def assist(
 # --- Document upload endpoint (multipart) -----------------------------------
 
 
+async def _read_form_document_uploads(
+    file: UploadFile | None,
+    files: list[UploadFile] | None,
+) -> tuple[list[UploadPart], str]:
+    """Read legacy single `file` or multiple `files` parts from multipart form."""
+    parts: list[UploadFile] = []
+    if files:
+        parts.extend(files)
+    elif file is not None:
+        parts.append(file)
+    if not parts:
+        raise HTTPException(status_code=422, detail="No file uploaded.")
+
+    uploads: list[UploadPart] = []
+    names: list[str] = []
+    for i, part in enumerate(parts):
+        data = await part.read()
+        if not data:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Upload {i + 1} is empty." if len(parts) > 1 else "The uploaded file is empty.",
+            )
+        if len(data) > _MAX_UPLOAD_BYTES:
+            mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"File {i + 1} is too large (limit {mb} MB)."
+                    if len(parts) > 1
+                    else f"File too large (limit {mb} MB)."
+                ),
+            )
+        name = part.filename or "document"
+        uploads.append((data, name, part.content_type))
+        names.append(name)
+
+    label = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1} more)"
+    return uploads, label
+
+
 @router.post(
     "/form-ai/assist-document",
     response_model=GenerateOutcome,
@@ -165,7 +210,14 @@ async def assist(
     tags=["form-ai"],
 )
 async def assist_document(
-    file: UploadFile = File(..., description="The source document (PDF, DOCX, image, or text)."),
+    file: UploadFile | None = File(
+        default=None,
+        description="Single source document (legacy). Use `files` for multiple images.",
+    ),
+    files: list[UploadFile] | None = File(
+        default=None,
+        description="One or more uploads; multiple images use the screenshot pipeline.",
+    ),
     prompt: str | None = Form(default=None, description="Optional instruction; a server default is used if blank."),
     x_ai_session_id: Annotated[str | None, Header()] = None,
     base_json: str | None = Form(
@@ -192,12 +244,8 @@ async def assist_document(
     transports on one handler is not expressible cleanly. The frontend picks the
     endpoint by whether a file is attached.
     """
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=422, detail="The uploaded file is empty.")
-    if len(data) > _MAX_UPLOAD_BYTES:
-        mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
-        raise HTTPException(status_code=422, detail=f"File too large (limit {mb} MB).")
+    uploads, file_label = await _read_form_document_uploads(file, files)
+    total_bytes = sum(len(u[0]) for u in uploads)
 
     base_form = _parse_optional_base_json(base_json)
 
@@ -209,10 +257,11 @@ async def assist_document(
     begin_trace(
         logger,
         "assist-document",
-        file=file.filename,
-        bytes=len(data),
-        content_type=file.content_type,
+        file=file_label,
+        bytes=total_bytes,
+        content_type=uploads[0][2] if len(uploads) == 1 else "multipart",
         append=base_form is not None,
+        upload_count=len(uploads),
         provider=getattr(provider, "name", type(provider).__name__),
     )
     outcome = "error"
@@ -220,16 +269,14 @@ async def assist_document(
         api="/form-ai/assist-document",
         kind="document",
         prompt=prompt,
-        file_name=file.filename,
+        file_name=file_label,
         session_id=x_ai_session_id,
     ) as run:
         try:
             result = await run_document_flow(
-                file_bytes=data,
-                filename=file.filename or "document",
-                content_type=file.content_type,
                 instruction=prompt,
                 provider=provider,
+                uploads=uploads,
                 base_form=base_form,
                 fast_provider=get_fast_provider(),
             )
@@ -264,7 +311,14 @@ async def assist_document(
 
 @router.post("/form-ai/assist-document-stream", tags=["form-ai"])
 async def assist_document_stream(
-    file: UploadFile = File(..., description="The source document (PDF, DOCX, image, or text)."),
+    file: UploadFile | None = File(
+        default=None,
+        description="Single source document (legacy). Use `files` for multiple images.",
+    ),
+    files: list[UploadFile] | None = File(
+        default=None,
+        description="One or more uploads; multiple images use the screenshot pipeline.",
+    ),
     prompt: str | None = Form(default=None, description="Optional instruction; a server default is used if blank."),
     x_ai_session_id: Annotated[str | None, Header()] = None,
     base_json: str | None = Form(
@@ -291,29 +345,39 @@ async def assist_document_stream(
     as an `error` event, NOT an HTTP error, because the 200 response has already
     started streaming by the time a failure can be known.
     """
-    data = await file.read()
+    try:
+        uploads, file_label = await _read_form_document_uploads(file, files)
+    except HTTPException as exc:
+        detail = exc.detail
+        err = [detail] if isinstance(detail, str) else [str(detail)]
+
+        async def reject_source():
+            yield _sse({"type": "error", "errors": err})
+
+        return StreamingResponse(reject_source(), media_type="text/event-stream")
 
     async def event_source():
         trace_started = time.monotonic()
+        total_bytes = sum(len(u[0]) for u in uploads)
         begin_trace(
             logger,
             "assist-document-stream",
-            file=file.filename,
-            bytes=len(data),
-            content_type=file.content_type,
+            file=file_label,
+            bytes=total_bytes,
+            content_type=uploads[0][2] if len(uploads) == 1 else "multipart",
             has_instruction=bool(prompt and prompt.strip()),
             append=bool(base_json and base_json.strip()),
+            upload_count=len(uploads),
         )
         async with track_request(
             api="/form-ai/assist-document-stream",
             kind="document",
             prompt=prompt,
-            file_name=file.filename,
+            file_name=file_label,
             session_id=x_ai_session_id,
         ) as run:
             async for chunk in _assist_document_stream_events(
-                data=data,
-                file=file,
+                uploads=uploads,
                 prompt=prompt,
                 base_json=base_json,
                 trace_started=trace_started,
@@ -333,8 +397,7 @@ async def assist_document_stream(
 
 async def _assist_document_stream_events(
     *,
-    data: bytes,
-    file: UploadFile,
+    uploads: list[UploadPart],
     prompt: str | None,
     base_json: str | None,
     trace_started: float,
@@ -349,17 +412,6 @@ async def _assist_document_stream_events(
             yield _sse({"type": "error", "errors": errors})
             run["outcome"] = "rejected"
             return
-        if not data:
-            logger.error("assist-document-stream rejected: empty upload")
-            yield _sse({"type": "error", "errors": ["The uploaded file is empty."]})
-            run["outcome"] = "rejected"
-            return
-        if len(data) > _MAX_UPLOAD_BYTES:
-            mb = _MAX_UPLOAD_BYTES // (1024 * 1024)
-            logger.error("assist-document-stream rejected: %d bytes > limit", len(data))
-            yield _sse({"type": "error", "errors": [f"File too large (limit {mb} MB)."]})
-            run["outcome"] = "rejected"
-            return
         try:
             provider = get_provider()
         except LLMError as exc:
@@ -372,11 +424,9 @@ async def _assist_document_stream_events(
         deltas = delta_chars = 0
         try:
             async for event, payload in run_document_flow_stream(
-                file_bytes=data,
-                filename=file.filename or "document",
-                content_type=file.content_type,
                 instruction=prompt,
                 provider=provider,
+                uploads=uploads,
                 base_form=parsed_base,
                 fast_provider=get_fast_provider(),
             ):
@@ -404,7 +454,14 @@ async def _assist_document_stream_events(
                     )
                     done_evt: dict = {"type": "done", "form": payload}
                     if isinstance(payload, dict):
-                        follow = await _kb_followup_event(payload)
+                        filled, pa_warn = await _form_with_pa_fill(payload, None)
+                        done_evt["form"] = filled
+                        if pa_warn:
+                            logger.info(
+                                "assist-document-stream: pa fill: %s",
+                                "; ".join(pa_warn)[:500],
+                            )
+                        follow = await _kb_followup_event(filled)
                         if follow:
                             done_evt.update(follow)
                     yield _sse(done_evt)
@@ -462,6 +519,21 @@ def _dismissed_kb_keys(raw: list[str] | None) -> set[str]:
     return {k.strip() for k in raw if isinstance(k, str) and k.strip()}
 
 
+async def _form_with_pa_fill(
+    form: dict,
+    warnings: list[str] | None = None,
+    *,
+    enabled: bool = True,
+) -> tuple[dict, list[str]]:
+    """Optional Gurmukhi fill for empty pa on LocalizedText (proposal forms only)."""
+    if not enabled:
+        return form, list(warnings or [])
+    if not isinstance(form, dict) or not isinstance(form.get("sections"), list):
+        return form, list(warnings or [])
+    filled, pa_warnings = await fill_missing_pa_translations(form)
+    return filled, list(warnings or []) + pa_warnings
+
+
 async def _kb_followup_event(
     form: dict,
     dismissed_kb_recommendations: list[str] | None = None,
@@ -494,8 +566,10 @@ async def _kb_followup_response(
     dismissed_kb_recommendations: list[str] | None = None,
     *,
     kb_snapshot: list | None = None,
+    fill_pa: bool = True,
 ) -> GenerateOutcome:
     """If a published recommendation matches, ask before returning a proposal."""
+    form, warnings = await _form_with_pa_fill(form, warnings, enabled=fill_pa)
     follow = await _kb_followup_event(
         form, dismissed_kb_recommendations, kb_snapshot=kb_snapshot
     )
@@ -550,12 +624,18 @@ async def _run_edit(
     dismissed_kb_recommendations: list[str] | None = None,
 ) -> GenerateOutcome:
     """Drive the edit-mode pipeline and map its result to an HTTP response."""
+    settings = get_settings()
+    fill_pa = settings.auto_fill_pa_on_edit or instruction_is_pa_fill_only(instruction)
+
     kb_choice = parse_followup_choice(instruction, target_field_ids)
     if kb_choice:
         kb = await fetch_live_kb()
         form, warnings, err = apply_followup_choice(base_json, kb, kb_choice)
         if err:
             raise HTTPException(status_code=422, detail={"errors": [err]})
+        form, warnings = await _form_with_pa_fill(
+            form, warnings, enabled=fill_pa
+        )
         return GenerateResponse(form=form, warnings=warnings, diff=None)
 
     try:
@@ -590,6 +670,7 @@ async def _run_edit(
         result.diff,
         dismissed_kb_recommendations=dismissed_kb_recommendations,
         kb_snapshot=result.kb_snapshot,
+        fill_pa=fill_pa,
     )
 
 

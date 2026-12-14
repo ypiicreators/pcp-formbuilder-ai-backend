@@ -118,7 +118,15 @@ def select_context(form: dict[str, Any], prompt: str) -> ContextSelection:
     Builds the index once and reuses it for resolution, dependency analysis, and
     context construction.
     """
+    from app.core.cross_field_validators import looks_like_cross_field_validator_prompt
+
     index = build_index(form)
+
+    if looks_like_cross_field_validator_prompt(prompt):
+        return _full_form(
+            form,
+            reason="crossFieldValidators are form-root; compact view includes them",
+        )
 
     if _looks_like_multi_intent(prompt):
         return _full_form(

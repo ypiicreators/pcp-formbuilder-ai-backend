@@ -12,6 +12,7 @@ from typing import Any
 EKYC_SECTION_ID = "beneficiary_ekyc"
 DETAILS_SECTION_ID = "applicant_details"
 NAME_PAIR_SECTION_ID = "applicant_name_section"
+DEMOGRAPHIC_SECTION_ID = "demographic_details_section"
 
 _NAME_PAIR_RE = re.compile(
     r"\b(applicant\s+name|full\s+name|name\s+in\s+english|name\s+english)\b",
@@ -166,6 +167,86 @@ def requested_applicant_name_pair(instruction: str | None) -> bool:
     if not text or requested_beneficiary_section_ids(text):
         return False
     return bool(_NAME_PAIR_RE.search(text))
+
+
+def requested_demographic_gender_age_dob(instruction: str | None) -> bool:
+    """Gender plus age and/or date of birth in a new section (not full applicant_details)."""
+    text = (instruction or "").strip()
+    if not text or requested_beneficiary_section_ids(text):
+        return False
+    has_gender = bool(re.search(r"\bgender\b", text, re.IGNORECASE))
+    has_age = bool(re.search(r"\bage\b", text, re.IGNORECASE))
+    has_dob = bool(
+        re.search(r"\b(date\s+of\s+birth|dob)\b", text, re.IGNORECASE)
+    )
+    return has_gender and (has_age or has_dob)
+
+
+def demographic_gender_age_dob_section() -> dict[str, Any]:
+    """Minimal gender + DOB + calculated age (canonical ids for Punjab forms)."""
+    return {
+        "id": DEMOGRAPHIC_SECTION_ID,
+        "title": _lab("Demographic Details", "ਜਨਸੰਖਿਆ ਸਬੰਧੀ ਵੇਰਵੇ"),
+        "fields": [
+            {
+                "id": "gender",
+                "type": "select",
+                "label": _lab("Gender", "ਲਿੰਗ"),
+                "required": True,
+                "options": [
+                    {
+                        "value": 1,
+                        "label": _lab("Male", "ਪੁਰਖ"),
+                    },
+                    {
+                        "value": 2,
+                        "label": _lab("Female", "ਮਾਦਾ"),
+                    },
+                    {
+                        "value": 3,
+                        "label": _lab("Other", "ਹੋਰ"),
+                    },
+                ],
+            },
+            {
+                "id": "date_of_birth",
+                "type": "date",
+                "label": _lab("Date of Birth", "ਜਨਮ ਦੀ ਤਾਰੀਖ"),
+                "placeholder": _ph("DD/MM/YYYY", "ਦਿਨ/ਮਹੀਨਾ/ਸਾਲ"),
+                "required": True,
+                "validators": [
+                    {
+                        "type": "pastOnly",
+                        "errorMessage": _lab(
+                            "Date of birth must be in the past",
+                            "ਜਨਮ ਦੀ ਤਾਰੀਖ ਭੂਤਕਾਲ ਵਿੱਚ ਹੋਣੀ ਚਾਹੀਦੀ ਹੈ",
+                        ),
+                    }
+                ],
+                "format": "DD/MM/YYYY",
+                "maxDate": "today",
+            },
+            {
+                "id": "age",
+                "type": "calculated",
+                "label": _lab("Age", "ਉਮਰ"),
+                "readonly": True,
+                "formula": "calculateAge(date_of_birth)",
+            },
+        ],
+    }
+
+
+def prompt_is_name_plus_demographic_pack(description: str | None) -> bool:
+    """Applicant name EN/PA section plus gender/age/DOB — serve from KB helpers, no LLM."""
+    text = description or ""
+    if not requested_applicant_name_pair(text):
+        return False
+    if not requested_demographic_gender_age_dob(text):
+        return False
+    if _OTHER_FORM_INTENT_RE.search(text):
+        return False
+    return True
 
 
 def beneficiary_details_section() -> dict[str, Any]:
@@ -381,11 +462,14 @@ def requested_beneficiary_section_ids(instruction: str | None) -> list[str]:
     if not text:
         return []
     from app.core.fast_edit import looks_like_section_reorder
+    from app.core.split_field_groups import looks_like_split_existing_groups
 
     adding = bool(
         re.search(r"\b(add|insert|create|include|new|build)\b", text, re.IGNORECASE)
     )
     if looks_like_section_reorder(text) and not adding:
+        return []
+    if looks_like_split_existing_groups(text) and not adding:
         return []
     want_details = bool(_DETAILS_RE.search(text))
     want_ekyc = bool(_EKYC_RE.search(text))

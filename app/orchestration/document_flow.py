@@ -108,6 +108,11 @@ _EXT_CONTENT_TYPE = {
 #: Hard upper bound on the attachment we send to the model.
 _MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024  # 15 MB
 
+#: Max images attached to one Assist prompt (same pipeline as DOCX screenshots).
+_MAX_PROMPT_IMAGES = 40
+
+UploadPart = tuple[bytes, str, str | None]
+
 # Detects instructions that treat the uploaded file as a reference baseline to adapt
 # rather than a verbatim spec ("similar form but...", "based on this with changes...").
 _REFERENCE_ADAPT_RE = re.compile(
@@ -307,12 +312,13 @@ class _Prepared:
 
 
 async def run_document_flow(
-    file_bytes: bytes,
-    filename: str,
-    content_type: str | None,
-    instruction: str | None,
-    provider: LLMProvider,
+    file_bytes: bytes | None = None,
+    filename: str = "document",
+    content_type: str | None = None,
+    instruction: str | None = None,
+    provider: LLMProvider | None = None,
     *,
+    uploads: list[UploadPart] | None = None,
     base_form: dict[str, Any] | None = None,
     max_repair_attempts: int | None = None,
     fast_provider: LLMProvider | None = None,
@@ -327,10 +333,19 @@ async def run_document_flow(
     if max_repair_attempts is None:
         max_repair_attempts = get_settings().max_repair_attempts
 
+    if provider is None:
+        return GenerateResult(
+            status=GenerateStatus.FAILED, errors=["LLM provider is required."]
+        )
+    resolved_uploads = _resolve_uploads(uploads, file_bytes, filename, content_type)
+    if isinstance(resolved_uploads, str):
+        return GenerateResult(status=GenerateStatus.FAILED, errors=[resolved_uploads])
+
     append = base_form is not None
-    ensure_trace(logger, "document_flow", file=filename, bytes=len(file_bytes))
+    trace_file, trace_bytes = _uploads_trace(resolved_uploads)
+    ensure_trace(logger, "document_flow", file=trace_file, bytes=trace_bytes)
     prep_started = time.monotonic()
-    prepared = _prepare_traced(file_bytes, filename, content_type)
+    prepared = _prepare_uploads_traced(resolved_uploads)
     if prepared.error:
         logger.error("document_flow: upload rejected: %s", prepared.error)
         return GenerateResult(status=GenerateStatus.FAILED, errors=[prepared.error])
@@ -407,12 +422,13 @@ async def run_document_flow(
 
 
 async def run_document_flow_stream(
-    file_bytes: bytes,
-    filename: str,
-    content_type: str | None,
-    instruction: str | None,
-    provider: LLMProvider,
+    file_bytes: bytes | None = None,
+    filename: str = "document",
+    content_type: str | None = None,
+    instruction: str | None = None,
+    provider: LLMProvider | None = None,
     *,
+    uploads: list[UploadPart] | None = None,
     base_form: dict[str, Any] | None = None,
     max_repair_attempts: int | None = None,
     fast_provider: LLMProvider | None = None,
@@ -425,8 +441,17 @@ async def run_document_flow_stream(
 
     yield progress_event("read", "Reading your upload…")
 
-    ensure_trace(logger, "document_flow(stream)", file=filename, bytes=len(file_bytes))
-    prepared = _prepare_traced(file_bytes, filename, content_type)
+    if provider is None:
+        yield ("error", ["LLM provider is required."])
+        return
+    resolved_uploads = _resolve_uploads(uploads, file_bytes, filename, content_type)
+    if isinstance(resolved_uploads, str):
+        yield ("error", [resolved_uploads])
+        return
+
+    trace_file, trace_bytes = _uploads_trace(resolved_uploads)
+    ensure_trace(logger, "document_flow(stream)", file=trace_file, bytes=trace_bytes)
+    prepared = _prepare_uploads_traced(resolved_uploads)
     if prepared.error:
         logger.error("document_flow(stream): upload rejected: %s", prepared.error)
         yield ("error", [prepared.error])
@@ -461,7 +486,14 @@ async def run_document_flow_stream(
         return
 
     if prepared.screenshots:
-        yield progress_event("read", "Reading screenshots in the Word file…")
+        n = len(prepared.screenshots)
+        if prepared.extracted_text:
+            yield progress_event("read", "Reading screenshots in the Word file…")
+        else:
+            yield progress_event(
+                "read",
+                f"Reading {n} uploaded image{'s' if n != 1 else ''}…",
+            )
     prepared = await _hydrate_screenshots(prepared)
     if prepared.error:
         logger.error("document_flow(stream): screenshot hydrate failed: %s", prepared.error)
@@ -745,18 +777,48 @@ async def _hydrate_screenshots(prepared: _Prepared) -> _Prepared:
     return prepared
 
 
+def _resolve_uploads(
+    uploads: list[UploadPart] | None,
+    file_bytes: bytes | None,
+    filename: str,
+    content_type: str | None,
+) -> list[UploadPart] | str:
+    if uploads:
+        return uploads
+    if file_bytes is not None:
+        return [(file_bytes, filename, content_type)]
+    return "No upload provided."
+
+
+def _uploads_trace(uploads: list[UploadPart]) -> tuple[str, int]:
+    names = [u[1] or "document" for u in uploads]
+    label = names[0] if len(names) == 1 else f"{names[0]} (+{len(names) - 1} more)"
+    return label, sum(len(u[0]) for u in uploads)
+
+
 def _prepare_traced(
     file_bytes: bytes, filename: str, content_type: str | None
 ) -> _Prepared:
-    with stage(logger, "prepare_upload", file=filename, bytes=len(file_bytes)) as st:
-        prepared = prepare_document_upload(file_bytes, filename, content_type)
+    return _prepare_uploads_traced([(file_bytes, filename, content_type)])
+
+
+def _prepare_uploads_traced(uploads: list[UploadPart]) -> _Prepared:
+    trace_file, trace_bytes = _uploads_trace(uploads)
+    with stage(
+        logger, "prepare_upload", file=trace_file, bytes=trace_bytes, count=len(uploads)
+    ) as st:
+        prepared = prepare_document_from_uploads(uploads)
         st["path"] = (
             "rejected"
             if prepared.error
             else "reference_json"
             if prepared.reference_form is not None
+            else "multi_image_screenshots"
+            if prepared.screenshots and not prepared.extracted_text and len(uploads) > 1
             else "docx_text"
             if prepared.extracted_text is not None
+            else "screenshots_only"
+            if prepared.screenshots
             else "attachment"
         )
         st["text_chars"] = len(prepared.extracted_text or "")
@@ -764,6 +826,69 @@ def _prepare_traced(
         if prepared.error:
             st["error"] = prepared.error
         return prepared
+
+
+def _is_raster_image(filename: str, content_type: str | None) -> bool:
+    ext = Path(filename or "").suffix.lower()
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if ctype in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+        return True
+    return ext in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
+def _resolve_raster_content_type(filename: str, content_type: str | None) -> str:
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if ctype in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
+        return ctype
+    ext = Path(filename or "").suffix.lower()
+    return _EXT_CONTENT_TYPE.get(ext, "image/png")
+
+
+def prepare_document_from_uploads(uploads: list[UploadPart]) -> _Prepared:
+    """Route one or more uploads; multiple raster images use the DOCX screenshot pipeline."""
+    if not uploads:
+        return _Prepared(error="No upload provided.")
+    if len(uploads) == 1:
+        data, name, ctype = uploads[0]
+        return prepare_document_upload(data, name, ctype)
+
+    screenshots: list[Attachment] = []
+    for i, (data, filename, content_type) in enumerate(uploads):
+        if not data:
+            return _Prepared(error=f"Upload {i + 1} is empty.")
+        if len(data) > _MAX_ATTACHMENT_BYTES:
+            mb = _MAX_ATTACHMENT_BYTES // (1024 * 1024)
+            return _Prepared(
+                error=f"Image {i + 1} is too large (limit {mb} MB per file)."
+            )
+        if not _is_raster_image(filename, content_type):
+            return _Prepared(
+                error=(
+                    "When attaching multiple files, each must be an image "
+                    "(PNG, JPEG, GIF, or WebP). For PDF, Word, or reference JSON, "
+                    "attach one file at a time."
+                )
+            )
+        ctype = _resolve_raster_content_type(filename, content_type)
+        screenshots.append(
+            Attachment(
+                filename=filename or f"image-{i + 1}.png",
+                content_type=ctype,
+                data=data,
+            )
+        )
+
+    if len(screenshots) > _MAX_PROMPT_IMAGES:
+        return _Prepared(
+            error=f"Too many images (limit {_MAX_PROMPT_IMAGES} per message)."
+        )
+
+    return _Prepared(
+        screenshots=screenshots,
+        warnings=[
+            f"Processing {len(screenshots)} uploaded image(s) with the screenshot pipeline."
+        ],
+    )
 
 
 async def _load_kb_traced(instruction: str | None, prepared: _Prepared):

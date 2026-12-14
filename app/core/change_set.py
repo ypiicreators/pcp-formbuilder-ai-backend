@@ -57,6 +57,9 @@ class OpType(str, Enum):
     ADD_COLUMN = "addColumn"       # append a column to a table / computed_table / verification
     REMOVE_COLUMN = "removeColumn" # remove a column from a table-like field
     MOVE_COLUMN = "moveColumn"     # reorder a table column (after/before another)
+    ADD_CROSS_FIELD_VALIDATOR = "addCrossFieldValidator"
+    REMOVE_CROSS_FIELD_VALIDATOR = "removeCrossFieldValidator"
+    CLEAR_CROSS_FIELD_VALIDATORS = "clearCrossFieldValidators"
 
 
 #: Top-level keys the change-set must never touch (backend-owned metadata).
@@ -380,6 +383,22 @@ def _parse_one(op_type: OpType, raw: dict, i: int) -> tuple[Op | None, str]:
             return None, f"op[{i}] removeField requires 'fieldId'"
         return Op(type=op_type, field_id=fid, raw=raw), ""
 
+    if op_type is OpType.ADD_CROSS_FIELD_VALIDATOR:
+        val = raw.get("value")
+        if not isinstance(val, dict) or not str(val.get("expression") or "").strip():
+            return (
+                None,
+                f"op[{i}] addCrossFieldValidator requires value.expression (string)",
+            )
+        return Op(type=op_type, value=val, raw=raw), ""
+
+    if op_type is OpType.REMOVE_CROSS_FIELD_VALIDATOR:
+        vid = str(raw.get("validatorId") or raw.get("id") or "")
+        return Op(type=op_type, field_id=vid, raw=raw), ""
+
+    if op_type is OpType.CLEAR_CROSS_FIELD_VALIDATORS:
+        return Op(type=op_type, raw=raw), ""
+
     if op_type is OpType.MOVE_FIELD:
         if not fid:
             return None, f"op[{i}] moveField requires 'fieldId'"
@@ -641,6 +660,15 @@ def _validate_op_targets(
             return f"addSection section '{op.section_id}' already exists"
         if section_add_counts.get(op.section_id, 0) > 1:
             return f"addSection section '{op.section_id}' duplicated in change-set"
+        return ""
+
+    if op.type is OpType.ADD_CROSS_FIELD_VALIDATOR:
+        return ""
+
+    if op.type is OpType.REMOVE_CROSS_FIELD_VALIDATOR:
+        return ""
+
+    if op.type is OpType.CLEAR_CROSS_FIELD_VALIDATORS:
         return ""
 
     if op.type in (OpType.SET_COLUMN_PROP, OpType.UNSET_COLUMN_PROP,
@@ -1224,6 +1252,48 @@ def _apply_one(op: Op, form: dict) -> str:
             already_in_list=True,
         )
         return op.table_id
+
+    if op.type is OpType.ADD_CROSS_FIELD_VALIDATOR:
+        from app.core.cross_field_validators import (
+            _existing_validator_ids,
+            _normalize_rule,
+        )
+
+        used = _existing_validator_ids(form)
+        rule = _normalize_rule(op.value if isinstance(op.value, dict) else {}, used)
+        if not rule:
+            raise ValueError("addCrossFieldValidator value must include expression")
+        rows = form.get("crossFieldValidators")
+        if not isinstance(rows, list):
+            rows = []
+            form["crossFieldValidators"] = rows
+        by_id = {
+            str(r.get("id")): r for r in rows if isinstance(r, dict) and r.get("id")
+        }
+        by_id[rule["id"]] = rule
+        form["crossFieldValidators"] = list(by_id.values())
+        return rule["id"]
+
+    if op.type is OpType.REMOVE_CROSS_FIELD_VALIDATOR:
+        rows = form.get("crossFieldValidators")
+        if not isinstance(rows, list):
+            return op.field_id or "crossFieldValidators"
+        vid = (op.field_id or "").strip()
+        if not vid:
+            form.pop("crossFieldValidators", None)
+            return "crossFieldValidators"
+        form["crossFieldValidators"] = [
+            r
+            for r in rows
+            if not (isinstance(r, dict) and str(r.get("id")) == vid)
+        ]
+        if not form["crossFieldValidators"]:
+            form.pop("crossFieldValidators", None)
+        return vid or "crossFieldValidators"
+
+    if op.type is OpType.CLEAR_CROSS_FIELD_VALIDATORS:
+        form.pop("crossFieldValidators", None)
+        return "crossFieldValidators"
 
     return ""
 
