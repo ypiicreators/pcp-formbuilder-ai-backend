@@ -85,6 +85,7 @@ _PATCH_KEYS = frozenset(
         "autoFillFormAadharEkyc",
         "lockAfterAutoFill",
         "allowedTypes",
+        "minSizeKB",
         "maxSizeMB",
         "required",
         "multiple",

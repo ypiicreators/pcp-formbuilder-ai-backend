@@ -9,11 +9,71 @@ from app.kb.binder import _walk_fields
 from app.validation.schema import OPTION_BEARING_TYPES
 
 _SLUG_RE = re.compile(r"[_\-]+")
+_FILE_UPLOAD_TYPES = frozenset({"file", "live_capture", "live_capture_general"})
+# Match admin fieldDefaults.ts (file type).
+_DEFAULT_ALLOWED_TYPES = ["pdf", "jpg", "jpeg", "png"]
+_DEFAULT_MIN_SIZE_KB = 500
+_DEFAULT_MAX_SIZE_MB = 3
+_DEFAULT_MAX_FILES = 1
+# Models often emit maxSizeKB: 5 meaning 5 MB, or maxSizeMB: 5 from older prompts.
+_LEGACY_LLM_MAX_MB = 5
+_MIN_LEGIT_MAX_SIZE_KB = 1024
 
 
 def _en_from_id(field_id: str) -> str:
     text = _SLUG_RE.sub(" ", (field_id or "").strip()).strip()
     return text[:1].upper() + text[1:] if text else "Field"
+
+
+def _coerce_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        n = int(value)
+        return n if n > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        n = int(value.strip())
+        return n if n > 0 else None
+    return None
+
+
+def _normalize_file_max_size(field: dict[str, Any]) -> None:
+    """Citizen forms use maxSizeMB (builder default 3). LLM often sets maxSizeKB: 5."""
+    mkb = _coerce_positive_int(field.get("maxSizeKB"))
+    mmb = _coerce_positive_int(field.get("maxSizeMB"))
+
+    misplaced_mb_in_kb = False
+    if mkb is not None and mkb < _MIN_LEGIT_MAX_SIZE_KB:
+        misplaced_mb_in_kb = True
+        field.pop("maxSizeKB", None)
+        if mmb is None:
+            mmb = mkb
+
+    if misplaced_mb_in_kb and mmb == _LEGACY_LLM_MAX_MB:
+        mmb = _DEFAULT_MAX_SIZE_MB
+
+    if mmb == _LEGACY_LLM_MAX_MB:
+        mmb = _DEFAULT_MAX_SIZE_MB
+
+    if mmb is None:
+        mmb = _DEFAULT_MAX_SIZE_MB
+
+    field["maxSizeMB"] = mmb
+    field.pop("maxSizeKB", None)
+
+
+def _ensure_file_upload_defaults(field: dict[str, Any]) -> None:
+    ftype = field.get("type")
+    if ftype not in _FILE_UPLOAD_TYPES:
+        return
+    allowed = field.get("allowedTypes")
+    if not isinstance(allowed, list) or not allowed:
+        field["allowedTypes"] = list(_DEFAULT_ALLOWED_TYPES)
+    _normalize_file_max_size(field)
+    if field.get("minSizeKB") is None and field.get("MinsizeInKB") is None:
+        field["minSizeKB"] = _DEFAULT_MIN_SIZE_KB
+    if field.get("maxFiles") is None:
+        field["maxFiles"] = _DEFAULT_MAX_FILES
 
 
 def _fill_locale(value: Any) -> None:
@@ -62,6 +122,12 @@ def ensure_form_l1_defaults(form: dict[str, Any]) -> None:
             opts = field.get("options")
             if not isinstance(opts, list) or not opts:
                 field["options"] = [{"value": 1, "label": {"en": "Option 1"}}]
+
+        _ensure_file_upload_defaults(field)
+        if ftype == "table":
+            for col in field.get("columns") or []:
+                if isinstance(col, dict):
+                    _ensure_file_upload_defaults(col)
 
     _fix_en_to_pa_transliteration(form)
 

@@ -65,7 +65,7 @@ FEATURE_MARKER_KEYS = (
     "requiredExpression", "highlightRules",
     "autofillFromProfile", "autofillFromOCR",
     "autoFillFormAadharEkyc", "autoFillFormPan", "lockAfterAutoFill",
-    "OCR", "allowedTypes", "enableBlurDetection",
+    "OCR", "allowedTypes", "minSizeKB", "maxSizeMB", "enableBlurDetection",
     "computation", "htmlContent",
     "trigger_mode", "trigger_on_change",
     "trim", "capitalizeFirstWord", "capitalizeAll",

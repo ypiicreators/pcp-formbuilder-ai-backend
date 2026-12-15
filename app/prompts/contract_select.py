@@ -78,7 +78,8 @@ _KEYWORD_CHAPTERS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(file|upload|scan|ocr|live capture|photo|document upload)\b", re.I
+            r"\b(file|upload|uploader|scan|ocr|live capture|photo|document upload)\b",
+            re.I,
         ),
         "File upload / live capture",
     ),

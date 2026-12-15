@@ -24,7 +24,7 @@ RULES:
 - Never change id or type. Python keeps the skeleton for everything else.
 - Allowed patch keys: options, visibleWhen, hiddenWhen, dependsOn, dependsOnAny,
   datasource, kbKey, source, autoFillFormAadharEkyc, lockAfterAutoFill,
-  allowedTypes, maxSizeMB, required.
+  allowedTypes, minSizeKB, maxSizeMB, maxFiles, required.
 - Do NOT add field-level validators for cross-field rules.
 - Static select/radio/multiselect option "value" MUST be integers 1, 2, 3, …
   Labels stay English strings. YES/NO radios keep "YES"/"NO".

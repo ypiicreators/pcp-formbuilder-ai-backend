@@ -412,8 +412,8 @@ select plus a file upload:
 - The proof-type select is a Dropdown API from the DMS document-type endpoint
   (docs.identity_proof_types for identity). For address / other categories use the
   same endpoint but do NOT guess the CategoryId; leave a TODO warning instead.
-- Every upload is type file with allowedTypes (.pdf .jpg .jpeg .png), maxSizeMB
-  (default 5), maxFiles (default 1) and a DocumentType label. Mandatory documents
+- Every upload is type file with allowedTypes ["pdf","jpg","jpeg","png"], minSizeKB
+  (500), maxSizeMB (3), maxFiles (1) and a DocumentType label. Mandatory documents
   are required; "other document" is optional.
 - Conditional documents use visibleWhen on the controlling field.
 - Aadhaar card upload: OCR true + doc_type "aadhaar".
@@ -422,6 +422,7 @@ select plus a file upload:
         [
             "document",
             "upload",
+            "uploader",
             "proof",
             "attachment",
             "certificate copy",

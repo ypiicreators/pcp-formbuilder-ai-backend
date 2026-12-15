@@ -133,6 +133,7 @@ async def run_edit_flow(
     target_field_ids: list[str] | None = None,
     max_repair_attempts: int | None = None,
     fast_provider: LLMProvider | None = None,
+    _disable_multi_step: bool = False,
 ) -> EditResult:
     """
     Run the edit pipeline for `instruction` against `form` using `provider`.
@@ -147,6 +148,19 @@ async def run_edit_flow(
     settings = get_settings()
     if max_repair_attempts is None:
         max_repair_attempts = settings.max_repair_attempts
+
+    if not _disable_multi_step:
+        from app.orchestration.multi_step_edit import try_run_multi_step_edit
+
+        multi = await try_run_multi_step_edit(
+            form,
+            instruction,
+            provider,
+            fast_provider,
+            target_field_ids=target_field_ids,
+        )
+        if multi is not None:
+            return multi
 
     # Reorder / pasted-section updates must run before KB bundle insertion.
     # Prompts that mention "Applicant eKYC" otherwise match the eKYC KB policy and
@@ -968,8 +982,10 @@ def _finalize(
     kb_snapshot: list[dict[str, Any]] | None = None,
 ) -> EditResult:
     """Build the diff and package a PROPOSAL result."""
+    from app.core.form_autofix import ensure_form_l1_defaults
     from app.core.form_merge import ensure_unique_field_ids
 
+    ensure_form_l1_defaults(updated)
     updated, dedupe_warnings = ensure_unique_field_ids(updated)
     warnings = warnings + dedupe_warnings
     # Recompute changed ids from the applied form vs original (robust even if

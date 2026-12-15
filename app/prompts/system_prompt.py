@@ -179,7 +179,8 @@ NESTED SHAPES (use EXACTLY these when the type calls for them):
     See FEATURE CONTRACT "Computed table". NEVER use "formula" on computed_table.
 
 - htmlDescription MUST include "htmlContent": LocalizedText.
-- file / live_capture: see FEATURE CONTRACT "File upload / live capture".
+- file / live_capture: see FEATURE CONTRACT "File upload / live capture"
+    (defaults: allowedTypes pdf/jpg/jpeg/png, minSizeKB 500, maxSizeMB 3, maxFiles 1).
 - otp (standalone): linkedField + otpSource. Prefer mobile_verification for SMS OTP.
 
 - applying_for: at most ONE per form; its "id" MUST be exactly "{APPLYING_FOR_FIXED_ID}".

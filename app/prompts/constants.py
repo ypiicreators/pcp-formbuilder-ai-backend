@@ -818,13 +818,16 @@ FEATURE_CONTRACTS: list[dict] = [
     {
         "name": "File upload / live capture",
         "summary": (
-            "Upload and camera fields use FLAT file properties. OCR is a boolean "
-            "plus doc_type -- not a separate field type."
+            "Upload and camera fields use FLAT file properties. Every type file "
+            "(and file table columns) should include allowedTypes "
+            '[\"pdf\",\"jpg\",\"jpeg\",\"png\"], minSizeKB 500, maxSizeMB 3, maxFiles 1. '
+            "OCR is a boolean plus doc_type -- not a separate "
+            "field type."
         ),
         "properties": {
-            "allowedTypes": 'string[] of extensions, e.g. [".pdf",".jpg",".jpeg",".png"]',
-            "maxSizeMB": "number -- prefer this OR maxSizeKB, not both unless needed",
-            "maxSizeKB": "number",
+            "allowedTypes": 'string[] of extensions without a dot, e.g. ["pdf","jpg","jpeg","png"]',
+            "maxSizeMB": "number megabytes -- REQUIRED for citizen JSON (default 3)",
+            "maxSizeKB": "number kilobytes -- rarely used; do NOT put MB here (no maxSizeKB: 5)",
             "minSizeKB": "number",
             "maxFiles": "number of files allowed",
             "minResolution": '{ "width": number, "height": number }',
@@ -847,8 +850,9 @@ FEATURE_CONTRACTS: list[dict] = [
             "type": "file",
             "label": {"en": "Aadhaar Card"},
             "required": True,
-            "allowedTypes": [".jpg", ".jpeg", ".png", ".pdf"],
-            "maxSizeMB": 5,
+            "allowedTypes": ["pdf", "jpg", "jpeg", "png"],
+            "minSizeKB": 500,
+            "maxSizeMB": 3,
             "maxFiles": 1,
             "DocumentType": {"en": "Aadhaar", "pa": "ਆਧਾਰ"},
             "OCR": True,
@@ -858,6 +862,8 @@ FEATURE_CONTRACTS: list[dict] = [
         },
         "never": [
             "OCR: true without doc_type",
+            "maxSizeMB: 5 (builder default is maxSizeMB: 3)",
+            "maxSizeKB for ordinary document caps (use maxSizeMB only)",
             "using validators fileType/maxSize instead of allowedTypes/maxSizeMB "
             "(the builder writes the flat keys)",
             "setting OCR on live_capture (file only in the builder)",

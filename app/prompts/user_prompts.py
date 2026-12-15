@@ -92,8 +92,11 @@ If the requirement asks for a total / sum of a specific table column (e.g.
 income), that column MUST be type "number" with "showTotal": true. Do not set
 showTotal on any other column unless the requirement also asks to sum it.
 
-Use FEATURE CONTRACT property names for advanced config: file OCR (OCR +
-doc_type + allowedTypes), API dropdowns (datasource url/method/payload), eKYC
+Use FEATURE CONTRACT property names for advanced config: every file upload uses
+defaults allowedTypes ["pdf","jpg","jpeg","png"], minSizeKB 500, maxSizeMB 3
+(never maxSizeKB for the MB cap), maxFiles 1, plus DocumentType; file OCR adds
+OCR + doc_type. API dropdowns
+(datasource url/method/payload), eKYC
 autofill (source + autoFillFormAadharEkyc), PAN autofill, profile autofill,
 computed_table.computation, api_trigger api_config, date validators, highlightRules,
 requiredExpression, htmlContent on htmlDescription. Never invent aliases.
@@ -353,7 +356,8 @@ Apply the requested changes specifically to the target field(s) listed above. Do
             '(e.g. {"search_method":["PROPERTY_ID","SCHEME_NAME"]}).\n'
             '- "Enable Default Value" / static pre-fill on form load: setProp "autoFillWhen" with '
             '{"field":"form_load","value":"true","source":{"type":"static","value":"<val>"}} (NO "defaultValue" key).\n'
-            '- File OCR: setProp OCR=true AND doc_type (aadhaar|pan|passport|driving_license|voter_id) plus allowedTypes/maxSizeMB.\n'
+            '- File upload: setProp allowedTypes ["pdf","jpg","jpeg","png"], minSizeKB 500, maxSizeMB 3, maxFiles 1, DocumentType.\n'
+            '- File OCR: setProp OCR=true AND doc_type (aadhaar|pan|passport|driving_license|voter_id) with those upload defaults.\n'
             '- eKYC fill: setProp source + autoFillFormAadharEkyc. Computed table: setProp computation (never formula).'
         )
     if has_api:

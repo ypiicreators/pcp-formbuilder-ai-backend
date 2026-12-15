@@ -78,7 +78,7 @@ def test_file_ocr_valid():
         "type": "file",
         "label": {"en": "Scan"},
         "allowedTypes": [".jpg", ".pdf"],
-        "maxSizeMB": 5,
+        "maxSizeMB": 3,
         "OCR": True,
         "doc_type": "aadhaar",
     })
