@@ -100,12 +100,20 @@ Punjabi field id. Do not enable transliteration on the Punjabi field.
 
 def prompt_is_kb_section_blocks_only(description: str | None) -> bool:
     """True when generate can be served from address, beneficiary, and/or name-pair KB."""
-    text = description or ""
+    from app.kb.nl_typos import normalize_section_prompt_typos
+
+    text = normalize_section_prompt_typos(description or "")
     addr = requested_address_section_ids(text)
     ben = requested_beneficiary_section_ids(text)
     names = requested_applicant_name_pair(text)
     if not addr and not ben and not names:
         return False
+    count_match = re.search(r"\b(\d+)\s+sections?\b", text, re.IGNORECASE)
+    if count_match:
+        want = int(count_match.group(1))
+        got = len(addr) + len(ben) + (1 if names else 0)
+        if got < want:
+            return False
     if _FORCE_LLM_RE.search(text):
         return False
     # Gender/DOB/etc. are not in the name-pair pack (they are in full applicant_details).
@@ -174,26 +182,6 @@ def _apply_kb_bundles(
         form["sections"].append(applicant_name_pair_section())
         warnings.append("Inserted Applicant Name (English/Punjabi) from the Knowledge Base.")
         logger.info("generate_flow: applicant_name pair from KB (0 LLM tokens)")
-    if addr_ids:
-        bundle_key = address_bundle_key_from_kb(kb_snapshot)
-        if bundle_key:
-            form, addr_warnings = apply_bundle(
-                form,
-                kb_snapshot,
-                bundle_key,
-                only_section_ids=addr_ids,
-            )
-            warnings.extend(addr_warnings)
-            logger.info(
-                "generate_flow: form from KB address bundle %s (0 LLM tokens)",
-                bundle_key,
-            )
-        else:
-            logger.warning(
-                "generate_flow: address sections requested but KB bundle is not "
-                "published; falling back to LLM"
-            )
-            missing.append("address bundle missing")
     if ben_ids:
         bundle_key = beneficiary_bundle_key_from_kb(kb_snapshot)
         if bundle_key:
@@ -214,6 +202,26 @@ def _apply_kb_bundles(
                 "not published; falling back to LLM"
             )
             missing.append("beneficiary bundle missing")
+    if addr_ids:
+        bundle_key = address_bundle_key_from_kb(kb_snapshot)
+        if bundle_key:
+            form, addr_warnings = apply_bundle(
+                form,
+                kb_snapshot,
+                bundle_key,
+                only_section_ids=addr_ids,
+            )
+            warnings.extend(addr_warnings)
+            logger.info(
+                "generate_flow: form from KB address bundle %s (0 LLM tokens)",
+                bundle_key,
+            )
+        else:
+            logger.warning(
+                "generate_flow: address sections requested but KB bundle is not "
+                "published; falling back to LLM"
+            )
+            missing.append("address bundle missing")
     missing.extend(
         w
         for w in warnings

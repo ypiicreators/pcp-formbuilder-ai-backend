@@ -231,8 +231,15 @@ def materialize_enrich_output(
     if not isinstance(obj, dict):
         return None, err or "enrich output was not a JSON object"
     if isinstance(obj.get("sections"), list):
-        return obj, ""
+        from app.kb.form_coercion import coerce_document_form_fields
+
+        coerced, _notes = coerce_document_form_fields(obj, skeleton=skeleton)
+        return coerced, ""
     mapped = _fields_map_from_obj(obj)
     if mapped is None:
         return None, "enrich output had no field patches"
-    return apply_enrich_patch(skeleton, mapped), ""
+    patched = apply_enrich_patch(skeleton, mapped)
+    from app.kb.form_coercion import coerce_document_form_fields
+
+    coerced, _notes = coerce_document_form_fields(patched, skeleton=skeleton)
+    return coerced, ""

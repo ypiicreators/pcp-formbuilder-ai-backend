@@ -126,8 +126,8 @@ def test_generate_mixed_address_and_beneficiary_uses_bundles(monkeypatch):
     )
     assert res.status is generate_flow.GenerateStatus.PROPOSAL, res.errors
     assert [s["id"] for s in res.form["sections"]] == [
-        PERMANENT_SECTION_ID,
         DETAILS_SECTION_ID,
+        PERMANENT_SECTION_ID,
     ]
 
 

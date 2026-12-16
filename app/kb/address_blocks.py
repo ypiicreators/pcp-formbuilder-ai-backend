@@ -511,7 +511,9 @@ def requested_address_section_ids(instruction: str | None) -> list[str]:
     permanent-address field sequence. Correspondence is added only when named.
     Split/separate of fields already on the form is not a KB insert.
     """
-    text = (instruction or "").strip()
+    from app.kb.nl_typos import normalize_section_prompt_typos
+
+    text = normalize_section_prompt_typos((instruction or "").strip())
     if not text:
         return []
     if looks_like_split_existing_addresses(text):

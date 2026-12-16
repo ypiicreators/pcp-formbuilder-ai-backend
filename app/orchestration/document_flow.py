@@ -388,6 +388,7 @@ async def run_document_flow(
         prepared,
         instruction,
         extract_provider,
+        kb_entries=kb_snapshot,
     )
     if parsed_spec:
         logger.info(
@@ -513,12 +514,18 @@ async def run_document_flow_stream(
     )
 
     extract_provider = fast_provider or provider
-    parsed_spec = _parse_spec_traced(prepared.extracted_text) if prepared.extracted_text else None
+    parsed_spec = (
+        _parse_spec_traced(prepared.extracted_text, kb_snapshot)
+        if prepared.extracted_text
+        else None
+    )
     if parsed_spec is None and prepared.vision_spec is not None:
-        parsed_spec = prepared.vision_spec
+        from app.core.filled_form_spec import normalize_filled_form_spec
+
+        parsed_spec = normalize_filled_form_spec(prepared.vision_spec, kb_snapshot)
         logger.info(
             "document_flow(stream): using Haiku screenshot spec sections=%d",
-            len(parsed_spec.sections),
+            len(parsed_spec.sections) if parsed_spec else 0,
         )
     if parsed_spec is None:
         yield progress_event("spec", "Understanding the document structure…")
@@ -926,11 +933,18 @@ async def _load_kb_traced(instruction: str | None, prepared: _Prepared):
     return kb_snapshot, kb_block, KbPromptContext(kb_snapshot, mode="document")
 
 
-def _parse_spec_traced(text: str | None):
+def _parse_spec_traced(
+    text: str | None,
+    kb_entries: list[dict[str, Any]] | None = None,
+):
     if not (text or "").strip():
         return None
     with stage(logger, "parse_spec", text_chars=len(text)) as st:
-        parsed = parse_field_spec_document(text)
+        from app.core.filled_form_spec import try_parse_or_normalize_filled_spec
+
+        parsed = try_parse_or_normalize_filled_spec(
+            text, parse_field_spec_document(text), kb_entries
+        )
         from app.core.caption_conditions import apply_caption_conditions
         from app.core.doc_chrome import ensure_live_capture_photos
 
@@ -1015,14 +1029,17 @@ async def _resolve_spec(
     provider: LLMProvider,
     *,
     is_reference_adapt: bool = False,
+    kb_entries: list[dict[str, Any]] | None = None,
 ):
-    parsed = _parse_spec_traced(prepared.extracted_text)
+    parsed = _parse_spec_traced(prepared.extracted_text, kb_entries)
     if parsed is None and prepared.vision_spec is not None:
+        from app.core.filled_form_spec import normalize_filled_form_spec
+
+        parsed = normalize_filled_form_spec(prepared.vision_spec, kb_entries)
         logger.info(
             "document_flow: using Haiku screenshot spec sections=%d",
-            len(prepared.vision_spec.sections),
+            len(parsed.sections) if parsed else 0,
         )
-        parsed = prepared.vision_spec
     if parsed is None:
         parsed = await _extract_spec_traced(
             prepared,
@@ -1074,6 +1091,12 @@ def _kb_bound_finalize(
         if generated is None:
             return finalize(generated, warnings, base_form)
         extra: list[str] = []
+        from app.kb.form_coercion import coerce_document_form_fields
+
+        generated, coerce_notes = coerce_document_form_fields(
+            generated, kb_entries=kb_snapshot
+        )
+        extra.extend(coerce_notes)
         if kb_snapshot:
             generated, id_warnings = apply_kb_field_ids(
                 generated, kb_snapshot, reserved_ids=form_field_ids(base_form)

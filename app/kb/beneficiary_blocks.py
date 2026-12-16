@@ -458,7 +458,9 @@ def requested_beneficiary_section_ids(instruction: str | None) -> list[str]:
     Generic “beneficiary details” / “applicant details” maps to applicant_details
     in JSON field order. eKYC is added only when named.
     """
-    text = (instruction or "").strip()
+    from app.kb.nl_typos import normalize_section_prompt_typos
+
+    text = normalize_section_prompt_typos((instruction or "").strip())
     if not text:
         return []
     from app.core.fast_edit import looks_like_section_reorder

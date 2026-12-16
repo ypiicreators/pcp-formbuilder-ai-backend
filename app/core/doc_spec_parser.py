@@ -310,12 +310,16 @@ def _one_catalog_field(raw: str, section_title: str) -> SpecField | None:
         mandatory = man_m.group(1).strip()
         line = line[: man_m.start()] + line[man_m.end() :]
     line = re.sub(r"\s+", " ", line).strip(" :-")
+    from app.core.canonical_field_labels import looks_like_sample_field_value
+
     ftype = ""
     if ":" in line:
         name, rest = line.split(":", 1)
         name = name.strip()
         ftype, extra = _type_from_catalog_rest(rest)
-        if extra:
+        if not ftype and looks_like_sample_field_value(rest.strip()):
+            extra = ""
+        elif extra:
             depends = f"{depends} {extra}".strip() if depends else extra
     else:
         name = line
@@ -526,6 +530,11 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
         titled = _parse_titled_outline(text)
         if titled is not None:
             return _gated_spec(titled, source="outline")
+        from app.core.filled_form_spec import parse_filled_form_document
+
+        filled = parse_filled_form_document(text)
+        if filled is not None:
+            return _gated_spec(filled, source="filled_form")
         return None
 
     total_fields = sum(len(s.fields) for s in sections)
@@ -533,6 +542,11 @@ def parse_field_spec_document(text: str) -> ParsedFieldSpec | None:
         titled = _parse_titled_outline(text)
         if titled is not None:
             return _gated_spec(titled, source="outline")
+        from app.core.filled_form_spec import parse_filled_form_document
+
+        filled = parse_filled_form_document(text)
+        if filled is not None:
+            return _gated_spec(filled, source="filled_form")
         return None
 
     return _gated_spec(
@@ -716,6 +730,10 @@ def spec_from_object(obj: Any) -> ParsedFieldSpec | None:
     cleaned = _apply_chrome_filter(
         ParsedFieldSpec(sections=sections, service_name=service_name or None)
     )
+    if cleaned is not None:
+        from app.core.filled_form_spec import normalize_filled_form_spec
+
+        cleaned = normalize_filled_form_spec(cleaned)
     return cleaned
 
 
@@ -759,6 +777,8 @@ def _is_confident_spec(parsed: ParsedFieldSpec, source: str) -> bool:
     )
     if source == "numbered_outline":
         return declared >= 2 and (declared / total) >= 0.4
+    if source == "filled_form":
+        return total >= 3
     return False
 
 
