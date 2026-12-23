@@ -6,6 +6,26 @@ from app.core.spec_skeleton import build_spec_skeleton, skeleton_field_counts
 from app.prompts.spec_enrich_prompts import build_spec_enrich_system_prompt
 
 
+def test_skeleton_date_of_birth_not_live_capture():
+    from app.core.doc_spec_parser import SpecField, SpecSection
+
+    spec = [
+        SpecSection(
+            number=1,
+            title="Beneficiary Details",
+            fields=[
+                SpecField(
+                    name="Date of Birth (dd/mm/yyyy)",
+                    field_type="live_capture",
+                )
+            ],
+        )
+    ]
+    form, _, _ = build_spec_skeleton(spec)
+    field = form["sections"][0]["fields"][0]
+    assert field["type"] == "date"
+
+
 def test_skeleton_matches_spec_counts():
     text = """\
 1. Applicant Details

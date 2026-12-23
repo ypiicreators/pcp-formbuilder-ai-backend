@@ -75,11 +75,24 @@ def looks_like_sample_field_value(value: str) -> bool:
     return bool(_SAMPLE_VALUE_RE.match(text))
 
 
+_DOB_LABEL_RE = re.compile(
+    r"\b(date\s+of\s+birth|\bdob\b|ਜਨਮ\s*ਦੀ\s*ਤਾਰੀਖ|ਜਨਮ\s*ਤਾਰੀਖ)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_date_of_birth_label(name: str) -> bool:
+    """True when the printed label is Date of Birth / DOB, not a photo box."""
+    return bool(_DOB_LABEL_RE.search(name or ""))
+
+
 def canonical_type_for_label(name: str, section_title: str = "") -> str:
     """Best-effort control type from label (+ section) before KB identity runs."""
     sec = (section_title or "").lower()
     n = (name or "").strip().lower()
     n = re.sub(r"\s*\((english|punjabi|ਪੰਜਾਬੀ)\)\s*", "", n, flags=re.IGNORECASE).strip()
+    if looks_like_date_of_birth_label(n):
+        return "date"
     if "document" in sec or any(
         h in n
         for h in (

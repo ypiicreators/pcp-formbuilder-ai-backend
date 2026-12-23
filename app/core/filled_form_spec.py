@@ -13,6 +13,7 @@ from typing import Any
 from app.core.canonical_field_labels import (
     canonical_type_for_label,
     is_known_field_type,
+    looks_like_date_of_birth_label,
     looks_like_sample_field_value,
 )
 from app.core.doc_spec_parser import ParsedFieldSpec, SpecField, SpecSection
@@ -186,6 +187,21 @@ def normalize_filled_form_spec(
         new_fields: list[SpecField] = []
         for fld in sec.fields:
             raw_type = (fld.field_type or "").strip()
+            if looks_like_date_of_birth_label(fld.name) and raw_type.lower() not in {
+                "date",
+                "",
+            }:
+                changed = True
+                new_fields.append(
+                    SpecField(
+                        name=fld.name,
+                        field_type="date",
+                        dependency=fld.dependency,
+                        mandatory=fld.mandatory,
+                        raw_line=fld.raw_line,
+                    )
+                )
+                continue
             if is_known_field_type(raw_type):
                 new_fields.append(fld)
                 continue

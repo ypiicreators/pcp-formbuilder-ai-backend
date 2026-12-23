@@ -23,6 +23,8 @@ Rules:
   those titles appear.
 - Names verbatim. Infer type from nearby words (Dropdown=select, Textbox=text,
   Calendar=date; document lists=file).
+- Date of Birth / DOB / ਜਨਮ ਤਾਰੀਖ is ALWAYS type date (never live_capture or file),
+  even if it sits next to a photo box or shows DD/MM/YYYY.
 - A printed photo box, passport-size / colour photo, or Size N x M (cm) is ONE
   live_capture field (camera). Label it from the heading (e.g. Beneficiary Photo).
   Do not emit Size, cm, or the box itself as text fields.

@@ -10,6 +10,7 @@ import re
 from typing import Any, Callable
 
 from app.core.doc_spec_parser import SpecCrossFieldValidator, SpecSection
+from app.core.canonical_field_labels import looks_like_date_of_birth_label
 from app.prompts.constants import ALLOWED_FIELD_TYPES
 
 _ALLOWED = {t.lower(): t for t in ALLOWED_FIELD_TYPES}
@@ -147,11 +148,15 @@ def build_spec_skeleton(
 
         for row in sec.fields:
             ftype = normalize_field_type(row.field_type)
+            if looks_like_date_of_birth_label(row.name):
+                ftype = "date"
             pinned = identity(row.name, ftype) if identity else None
             if pinned:
                 wanted = str(pinned["id"]).strip()
                 fid = _unique_id(wanted, used_ids)
                 ftype = normalize_field_type(str(pinned.get("type") or ftype))
+                if looks_like_date_of_birth_label(row.name):
+                    ftype = "date"
                 note = f"KB identity: '{row.name}' -> id '{fid}', type '{ftype}'."
                 if fid != wanted:
                     note += f" (id '{wanted}' was already taken)"

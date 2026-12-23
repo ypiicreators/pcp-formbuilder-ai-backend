@@ -85,7 +85,7 @@ Rules:
   payment/mode. They are NOT new sections. Put extra fields in the section
   they belong to. Merge scrolled lists into ONE option field, not three.
 - Names verbatim. Dropdown=select, Textbox=text, Calendar=date, photo box=
-  live_capture.
+  live_capture. Date of Birth / DOB is always date, never live_capture.
 - Ignore window chrome, Submit/buttons, red highlight boxes, SAMPLE values.
 - Do not invent Applicant Details / Documents / Declaration unless those
   headings appear on screen.

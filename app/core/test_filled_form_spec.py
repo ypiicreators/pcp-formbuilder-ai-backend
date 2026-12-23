@@ -85,6 +85,29 @@ def test_normalize_llm_value_as_type():
     assert by_name["District"] == "select"
 
 
+def test_normalize_dob_live_capture_to_date():
+    parsed = spec_from_object(
+        {
+            "sections": [
+                {
+                    "title": "Details",
+                    "fields": [
+                        {
+                            "name": "Date of Birth (dd/mm/yyyy)",
+                            "type": "live_capture",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    from app.core.filled_form_spec import normalize_filled_form_spec
+
+    out = normalize_filled_form_spec(parsed)
+    assert out is not None
+    assert out.sections[0].fields[0].field_type == "date"
+
+
 def test_skeleton_pins_gender_with_kb():
     parsed = parse_filled_form_document(FILLED_SAMPLE)
     assert parsed is not None

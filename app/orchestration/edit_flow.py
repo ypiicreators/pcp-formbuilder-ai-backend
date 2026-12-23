@@ -54,6 +54,7 @@ from app.core.context_selector import (
 from app.core.additive_sections import try_apply_additive_sections_via_generate
 from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
 from app.core.form_autofix import try_apply_fill_placeholders_edit
+from app.kb.form_coercion import try_apply_dob_live_capture_edit
 from app.core.paste_section import try_apply_pasted_section_update
 from app.core.add_calculated_age import try_apply_add_calculated_age_field
 from app.core.cross_field_validators import try_apply_cross_field_validators_edit
@@ -166,6 +167,18 @@ async def run_edit_flow(
     # "add the placeholders" must run before paste-section: the prompt often
     # includes the full form JSON, which would otherwise replace only the
     # first matching section.
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        dob_out = try_apply_dob_live_capture_edit(form, instruction)
+        if dob_out is not None:
+            updated_form, dob_warnings = dob_out
+            logger.info("edit_flow: date of birth live_capture -> date (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                dob_warnings,
+                "compact_full_form:dob_date",
+            )
+
     if settings.edit_deterministic_fast_path and not target_field_ids:
         ph_out = try_apply_fill_placeholders_edit(form, instruction)
         if ph_out is not None:
@@ -1000,7 +1013,10 @@ def _finalize(
     """Build the diff and package a PROPOSAL result."""
     from app.core.form_autofix import ensure_form_l1_defaults
     from app.core.form_merge import ensure_unique_field_ids
+    from app.kb.form_coercion import _fix_date_of_birth_fields
 
+    updated, dob_notes = _fix_date_of_birth_fields(updated)
+    warnings = warnings + dob_notes
     ensure_form_l1_defaults(updated, fill_placeholders=False)
     updated, dedupe_warnings = ensure_unique_field_ids(updated)
     warnings = warnings + dedupe_warnings

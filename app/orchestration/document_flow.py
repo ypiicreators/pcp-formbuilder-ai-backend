@@ -1115,6 +1115,10 @@ def _kb_bound_finalize(
             else (generated, [])
         )
         extra.extend(kb_warnings)
+        bound, dob_notes = coerce_document_form_fields(
+            bound, kb_entries=kb_snapshot
+        )
+        extra.extend(dob_notes)
         for note in extra:
             logger.info("document_flow: KB applied: %s", note)
         return finalize(bound, warnings + extra, base_form)
