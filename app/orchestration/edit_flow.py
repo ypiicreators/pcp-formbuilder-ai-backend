@@ -53,6 +53,7 @@ from app.core.context_selector import (
 )
 from app.core.additive_sections import try_apply_additive_sections_via_generate
 from app.core.fast_edit import try_apply_fast_edit, try_apply_section_move
+from app.core.form_autofix import try_apply_fill_placeholders_edit
 from app.core.paste_section import try_apply_pasted_section_update
 from app.core.add_calculated_age import try_apply_add_calculated_age_field
 from app.core.cross_field_validators import try_apply_cross_field_validators_edit
@@ -161,6 +162,21 @@ async def run_edit_flow(
         )
         if multi is not None:
             return multi
+
+    # "add the placeholders" must run before paste-section: the prompt often
+    # includes the full form JSON, which would otherwise replace only the
+    # first matching section.
+    if settings.edit_deterministic_fast_path and not target_field_ids:
+        ph_out = try_apply_fill_placeholders_edit(form, instruction)
+        if ph_out is not None:
+            updated_form, ph_warnings = ph_out
+            logger.info("edit_flow: filled missing placeholders (0 LLM tokens)")
+            return _finalize(
+                form,
+                updated_form,
+                ph_warnings,
+                "compact_full_form:placeholders",
+            )
 
     # Reorder / pasted-section updates must run before KB bundle insertion.
     # Prompts that mention "Applicant eKYC" otherwise match the eKYC KB policy and
@@ -985,7 +1001,7 @@ def _finalize(
     from app.core.form_autofix import ensure_form_l1_defaults
     from app.core.form_merge import ensure_unique_field_ids
 
-    ensure_form_l1_defaults(updated)
+    ensure_form_l1_defaults(updated, fill_placeholders=False)
     updated, dedupe_warnings = ensure_unique_field_ids(updated)
     warnings = warnings + dedupe_warnings
     # Recompute changed ids from the applied form vs original (robust even if

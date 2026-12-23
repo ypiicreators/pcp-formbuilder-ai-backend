@@ -150,3 +150,36 @@ company_name, company_pan, company_cin
 
 def test_no_section_json_is_not_this_path():
     assert try_apply_pasted_section_update(_form(), "make whether_convicted required") is None
+
+
+def test_pasted_section_fills_missing_placeholders_keeps_existing():
+    section = {
+        "id": "other_particulars_applicant",
+        "title": {"en": "Other"},
+        "fields": [
+            {
+                "id": "whether_convicted",
+                "type": "radio",
+                "label": {"en": "Whether convicted?"},
+                "options": [
+                    {"value": "YES", "label": {"en": "Yes"}},
+                    {"value": "NO", "label": {"en": "No"}},
+                ],
+            },
+            {
+                "id": "retainers_training_details",
+                "type": "textarea",
+                "label": {"en": "Retainers training"},
+                "placeholder": {"en": "Describe training", "pa": ""},
+            },
+        ],
+    }
+    prompt = "update the full other_particulars_applicant Section " + __import__("json").dumps(
+        section
+    )
+    out = try_apply_pasted_section_update(_form(), prompt)
+    assert out is not None
+    updated, _ = out
+    fields = updated["sections"][1]["fields"]
+    assert fields[0]["placeholder"]["en"] == "Select Whether convicted?"
+    assert fields[1]["placeholder"]["en"] == "Describe training"

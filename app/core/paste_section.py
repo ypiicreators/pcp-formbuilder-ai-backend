@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from app.core.change_set import _merge_api_config
+from app.core.form_autofix import _ensure_placeholders, fill_missing_placeholders
 from app.kb.binder import _walk_fields
 
 _CUSTOM_MAP_RE = re.compile(
@@ -112,6 +113,7 @@ def merge_fields_into_section(
         n = 0
         for fld in fields:
             incoming = copy.deepcopy(fld)
+            _ensure_placeholders(incoming)
             fid = str(incoming.get("id") or "")
             if not fid:
                 continue
@@ -201,6 +203,7 @@ def _replace_section(form: dict[str, Any], section: dict[str, Any]) -> str | Non
     incoming["id"] = sid
     if not isinstance(incoming.get("fields"), list):
         incoming["fields"] = []
+    fill_missing_placeholders({"sections": [incoming]})
     for i, sec in enumerate(sections):
         if isinstance(sec, dict) and sec.get("id") == sid:
             sections[i] = incoming

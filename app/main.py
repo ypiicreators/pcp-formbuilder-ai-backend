@@ -20,9 +20,17 @@ from app.config import get_settings
 from app.core.doc_trace import install_trace_filter
 from app.db import mongo
 from app.graph_agent.api import router as graph_agent_router
+from app.workflow_intent.api import router as workflow_intent_router
 
 # Clients sometimes call https://<host>/kb/... instead of /api/kb/....
-_BARE_API_PREFIXES = ("/kb", "/form-ai", "/workflow-ai", "/workflow-graph", "/health")
+_BARE_API_PREFIXES = (
+    "/kb",
+    "/form-ai",
+    "/workflow-ai",
+    "/workflow-graph",
+    "/workflow-intent",
+    "/health",
+)
 
 
 class ApiPrefixCompatMiddleware:
@@ -88,6 +96,7 @@ app.include_router(report_router, prefix="/api")
 app.include_router(usage_router, prefix="/api")
 app.include_router(kb_router, prefix="/api/kb")
 app.include_router(graph_agent_router, prefix="/api")
+app.include_router(workflow_intent_router, prefix="/api")
 
 
 @app.get("/", tags=["meta"])

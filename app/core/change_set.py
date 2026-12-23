@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from app.core.form_autofix import _ensure_placeholders
 from app.core.form_index import COLUMN_BEARING_TYPES, build_index
 from app.kb.binder import _walk_fields
 
@@ -1147,6 +1148,7 @@ def _apply_one(op: Op, form: dict) -> str:
             if index.has_id(fid):
                 _move_field(form, fid, dest_section_id=sec_id)
             else:
+                _ensure_placeholders(item)
                 dest.append(item)
         return sec_id
 
@@ -1190,6 +1192,8 @@ def _apply_one(op: Op, form: dict) -> str:
             )
             return op.field_id
         fields = section.setdefault("fields", [])
+        if isinstance(op.value, dict):
+            _ensure_placeholders(op.value)
         _place_in_list(
             fields,
             op.value,
@@ -1223,7 +1227,10 @@ def _apply_one(op: Op, form: dict) -> str:
 
     if op.type is OpType.ADD_COLUMN:
         table = index.get_field(op.table_id)
-        table.node.setdefault("columns", []).append(copy.deepcopy(op.value))
+        col = copy.deepcopy(op.value)
+        if isinstance(col, dict):
+            _ensure_placeholders(col)
+        table.node.setdefault("columns", []).append(col)
         return op.table_id
 
     if op.type is OpType.REMOVE_COLUMN:
