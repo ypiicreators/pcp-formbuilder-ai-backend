@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any, TypedDict
 
+logger = logging.getLogger(__name__)
+
 from langgraph.graph import END, StateGraph
 
+from app.core.llm_errors import user_message_for_llm_error
 from app.graph_agent.binder import apply_answers, resolve_spec
+from app.providers.base import LLMError
 from app.graph_agent.models import (
     GraphAgentMessageRequest,
     GraphAgentMessageResponse,
@@ -61,7 +66,15 @@ async def node_parse(state: AgentState) -> dict:
     elif (req.answers or waiting_for_form) and stored_spec:
         spec = stored_spec
     else:
-        spec = await parse_message(req)
+        try:
+            spec = await parse_message(req)
+        except LLMError as exc:
+            logger.warning("Graph agent LLM unavailable: %s", exc)
+            return {
+                "spec": WorkflowSpec(),
+                "status": "error",
+                "message": user_message_for_llm_error(exc),
+            }
 
     id_answers = {a.key: a.id for a in req.answers if a.id is not None}
     text_answers = {
@@ -98,6 +111,8 @@ async def node_parse(state: AgentState) -> dict:
 
 
 def node_resolve(state: AgentState) -> dict:
+    if state.get("status") == "error":
+        return {}
     questions = resolve_spec(state["spec"], state["req"])
     if questions:
         _SESSIONS[state["session_id"]] = {
@@ -117,6 +132,8 @@ def node_resolve(state: AgentState) -> dict:
 
 
 def node_plan(state: AgentState) -> dict:
+    if state.get("status") == "error":
+        return {}
     if state.get("status") == "needs_input":
         return {}
     plan = build_plan(state["spec"], state["req"])
@@ -177,10 +194,14 @@ async def run_graph_agent(
     if initial_spec is not None:
         invoke["initial_spec"] = initial_spec
     result = await _GRAPH.ainvoke(invoke)
+    status = result.get("status") or "error"
+    message = result.get("message") or ""
+    if status == "error" and not message:
+        message = "The AI service could not complete that request."
     return GraphAgentMessageResponse(
-        status=result.get("status") or "error",
+        status=status,
         session_id=sid,
-        message=result.get("message") or "",
+        message=message,
         questions=result.get("questions") or [],
         plan=result.get("plan") or [],
         plan_id=result.get("plan_id"),

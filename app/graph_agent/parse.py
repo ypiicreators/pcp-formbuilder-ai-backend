@@ -816,8 +816,8 @@ async def parse_message(req: GraphAgentMessageRequest) -> WorkflowSpec:
             _fill_missing_form_fields(spec, req.text)
             return spec
         logger.warning("LLM returned non-JSON; using heuristic parse")
-    except LLMError as exc:
-        logger.warning("LLM unavailable (%s); using heuristic parse", exc)
+    except LLMError:
+        raise
     except Exception:
         logger.exception("LLM parse failed; using heuristic parse")
     return heuristic_parse(req.text, req.graph.nodes)
