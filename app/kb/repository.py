@@ -175,14 +175,20 @@ async def insert_entry(db: AsyncIOMotorDatabase, rec: dict[str, Any]) -> None:
 async def replace_entry(db: AsyncIOMotorDatabase, rec: dict[str, Any]) -> None:
     catalog = doc_catalog(rec)
     key = rec["key"]
-    cid = _entry_id(catalog, key)
+    existing = await get_entry(db, key, catalog)
+    if not existing:
+        raise KeyError(f'KB entry "{key}" not found for replace')
+    # Keep the document's existing _id (ObjectId legacy vs catalog:key string).
+    cid = existing["_id"]
     rec = {**rec, "catalog": catalog.value}
     rec.pop("_id", None)
-    await db[ENTRIES].replace_one(_entry_query(catalog, key), {"_id": cid, **rec})
+    await db[ENTRIES].replace_one({"_id": cid}, {"_id": cid, **rec})
     v = snap(rec).model_dump()
     vid = _version_id(catalog, key, int(v["version"]))
-    await db[VERSIONS].insert_one(
-        {"_id": vid, "catalog": catalog.value, "key": key, **v}
+    await db[VERSIONS].replace_one(
+        {"_id": vid},
+        {"_id": vid, "catalog": catalog.value, "key": key, **v},
+        upsert=True,
     )
 
 

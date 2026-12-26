@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.db import mongo
 from app.kb import repository as repo
 from app.kb.catalog import KbCatalog, normalize_catalog
+from app.kb.code_owned import apply_code_owned_overrides
 
 logger = logging.getLogger("app.kb.loader")
 
@@ -169,7 +170,7 @@ async def fetch_live_kb(
 
         live_set: dict[str, int] = release.get("liveSet") or {}
         started = time.monotonic()
-        out = await _load_release_entries(db, live_set, cat)
+        out = apply_code_owned_overrides(await _load_release_entries(db, live_set, cat))
 
         by_kind: dict[str, int] = {}
         for e in out:
