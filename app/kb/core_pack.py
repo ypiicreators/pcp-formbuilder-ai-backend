@@ -241,19 +241,14 @@ Fields in order:
 4. permanent_address_pa_2 (textarea, Punjabi) — Address Line 2 Punjabi.
 5. state (select) — required. GeoUnit API. autofillFromProfile StateMeta.
 6. district (select) — required. dependsOn state. GeoUnit ParentId = state.
-7. tehsil (select) — required. visibleWhen state = [242] (Punjab). dependsOn district.
-8. tehsil_text (text, English) — required. visibleWhen state is not 242.
-   transliterationField tehsil_text_pa.
-9. tehsil_text_pa (text, Punjabi) — required. visibleWhen state is not 242.
-10. region_type (radio) — required. Static options Urban / Rural (string values
-    "Urban" and "Rural", not 1/2).
-11. ward (text) — Ward Number, required. visibleWhen region_type = ["Urban"].
-12. village (select) — required. visibleWhen region_type = ["Rural"] AND
-    state = [242]. dependsOn tehsil. GeoUnit village list.
-13. village_text (text, English) — visibleWhen Rural AND state is not 242.
-    transliterationField village_text_pa.
-14. village_text_pa (text, Punjabi) — same visibility as village_text.
-15. pin_code (pincode) — required, 6 digits, first digit not 0.
+7. tehsil (select) — required. dependsOn district. GeoUnit tehsil list for the
+   chosen district (dropdown only — never tehsil_text / tehsil_text_pa).
+8. region_type (radio) — required. Static options Urban / Rural (string values
+   "Urban" and "Rural", not 1/2).
+9. ward (text) — Ward Number, required. visibleWhen region_type = ["Urban"].
+10. village (select) — required. visibleWhen region_type = ["Rural"]. dependsOn
+    tehsil. GeoUnit village list (dropdown only — never village_text / village_text_pa).
+11. pin_code (pincode) — required, 6 digits, first digit not 0.
     eKYC Pincode. autofillFromProfile PinCode.
 
 SECTION correspondance_address

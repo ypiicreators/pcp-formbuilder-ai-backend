@@ -208,39 +208,9 @@ def permanent_address_section() -> dict[str, Any]:
                 "label": _lab("Tehsil", "ਤਹਿਸੀਲ"),
                 "placeholder": _ph("Please select tehsil", "ਕਿਰਪਾ ਕਰਕੇ ਤਹਿਸੀਲ ਚੁਣੋ"),
                 "required": True,
-                "visibleWhen": {"state": ["242"]},
-                "clearOnHide": True,
                 "dependsOn": ["district"],
                 "datasource": _geo("district", 13),
                 "autofillFromProfile": "TehsilMeta",
-            },
-            {
-                "id": "tehsil_text",
-                "type": "text",
-                "label": _lab("Tehsil (English)", "ਤਹਿਸੀਲ (ਅੰਗਰੇਜ਼ੀ)"),
-                "required": True,
-                "visibleWhen": {
-                    "operator": "AND",
-                    "conditions": [
-                        {"field": "state", "operator": "not_equals", "value": ["242"]}
-                    ],
-                },
-                "clearOnHide": True,
-                "transliteration": True,
-                "transliterationField": "tehsil_text_pa",
-            },
-            {
-                "id": "tehsil_text_pa",
-                "type": "text",
-                "label": _lab("Tehsil (Punjabi)", "ਤਹਿਸੀਲ (ਪੰਜਾਬੀ)"),
-                "required": True,
-                "visibleWhen": {
-                    "operator": "AND",
-                    "conditions": [
-                        {"field": "state", "operator": "not_equals", "value": ["242"]}
-                    ],
-                },
-                "clearOnHide": True,
             },
             {
                 "id": "region_type",
@@ -261,40 +231,13 @@ def permanent_address_section() -> dict[str, Any]:
                 "id": "village",
                 "type": "select",
                 "label": _lab("Village", "ਪਿੰਡ"),
+                "placeholder": _ph("Please select village", "ਕਿਰਪਾ ਕਰਕੇ ਪਿੰਡ ਚੁਣੋ"),
                 "required": True,
-                "visibleWhen": {"region_type": ["Rural"], "state": ["242"]},
+                "visibleWhen": {"region_type": ["Rural"]},
                 "clearOnHide": True,
                 "dependsOn": ["tehsil"],
                 "datasource": _geo("tehsil", 15),
                 "autofillFromProfile": "VillageMeta",
-            },
-            {
-                "id": "village_text",
-                "type": "text",
-                "label": _lab("Village (English)", "ਪਿੰਡ (ਅੰਗਰੇਜ਼ੀ)"),
-                "visibleWhen": {
-                    "operator": "AND",
-                    "conditions": [
-                        {"field": "region_type", "operator": "in", "value": ["Rural"]},
-                        {"field": "state", "operator": "not_equals", "value": "242"},
-                    ],
-                },
-                "clearOnHide": True,
-                "transliteration": True,
-                "transliterationField": "village_text_pa",
-            },
-            {
-                "id": "village_text_pa",
-                "type": "text",
-                "label": _lab("Village (Punjabi)", "ਪਿੰਡ (ਪੰਜਾਬੀ)"),
-                "visibleWhen": {
-                    "operator": "AND",
-                    "conditions": [
-                        {"field": "region_type", "operator": "in", "value": ["Rural"]},
-                        {"field": "state", "operator": "not_equals", "value": "242"},
-                    ],
-                },
-                "clearOnHide": True,
             },
             {
                 "id": "pin_code",

@@ -42,13 +42,9 @@ def test_address_policy_uses_reference_json_field_ids_in_order():
         "state",
         "district",
         "tehsil",
-        "tehsil_text",
-        "tehsil_text_pa",
         "region_type",
         "ward",
         "village",
-        "village_text",
-        "village_text_pa",
         "pin_code",
     ]
     correspondence = [
@@ -73,7 +69,9 @@ def test_address_policy_uses_reference_json_field_ids_in_order():
     corr_pos = body.index("SECTION correspondance_address")
     assert perm_pos < corr_pos
     assert body.index("1. same_as_permanent") < body.index("2. correspondance_address")
-    assert body.index("15. pin_code") < corr_pos
+    assert body.index("11. pin_code") < corr_pos
+    assert "tehsil_text" not in body
+    assert "village_text" not in body
     assert "cor_state" not in body
 
 

@@ -211,5 +211,14 @@ def test_section_builders_keep_reference_ids():
     corr = [f["id"] for f in correspondence_address_section()["fields"]]
     assert perm[0] == "permanent_address"
     assert perm[-1] == "pin_code"
+    assert "tehsil" in perm
+    assert "village" in perm
+    assert "tehsil_text" not in perm
+    assert "tehsil_text_pa" not in perm
+    assert "village_text" not in perm
+    assert "village_text_pa" not in perm
+    tehsil = next(f for f in permanent_address_section()["fields"] if f["id"] == "tehsil")
+    assert tehsil["type"] == "select"
+    assert "visibleWhen" not in tehsil
     assert corr[0] == "same_as_permanent"
     assert "correspondance_pin_code" in corr
