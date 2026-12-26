@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from app.core.canonical_field_labels import looks_like_date_of_birth_label
 from app.kb.match import OPTION_FIELD_TYPES, field_matches_entry, payload_roles
 
 PLACEHOLDER_RE = re.compile(r"^\{([a-z_]+)\}$")
@@ -158,6 +159,15 @@ def bind_kb_to_form(
             if not field_matches_entry(field, entry, text_l):
                 continue
             payload = entry.get("payload")
+            label = field.get("label")
+            en = label.get("en") if isinstance(label, dict) else str(label or "")
+            want = str((payload or {}).get("type") or "")
+            if looks_like_date_of_birth_label(en) and want in {
+                "live_capture",
+                "live_capture_general",
+                "file",
+            }:
+                continue
             if isinstance(payload, dict):
                 for k, v in payload.items():
                     if k not in ("id", "label"):

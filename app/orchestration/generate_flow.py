@@ -34,6 +34,7 @@ from app.core.change_set import (  # fence-tolerant JSON parse
     coerce_form_static_option_values,
 )
 from app.core.form_autofix import ensure_form_l1_defaults
+from app.kb.form_coercion import _fix_date_of_birth_fields
 from app.kb.address_blocks import (
     CORRESPONDENCE_SECTION_ID,
     PERMANENT_SECTION_ID,
@@ -47,10 +48,13 @@ from app.kb.beneficiary_blocks import (
     applicant_name_pair_section,
     beneficiary_bundle_key_from_kb,
     demographic_gender_age_dob_section,
+    mobile_contact_section,
+    prompt_is_basic_details_pack,
     prompt_is_name_plus_demographic_pack,
     requested_applicant_name_pair,
     requested_beneficiary_section_ids,
 )
+from app.core.form_merge import merge_generated_sections
 from app.kb.binder import bind_kb_to_form
 from app.kb.identity import apply_kb_field_ids, ensure_punjabi_pairs
 from app.kb.loader import fetch_live_kb
@@ -330,6 +334,35 @@ async def run_generate_flow(
 
     kb_snapshot = await fetch_live_kb()
 
+    if prompt_is_basic_details_pack(description):
+        form = {
+            "sections": [
+                applicant_name_pair_section(),
+                demographic_gender_age_dob_section(),
+                mobile_contact_section(),
+            ]
+        }
+        ensure_form_l1_defaults(form)
+        outcome = validate_form(form)
+        if not outcome.ok:
+            return GenerateResult(
+                status=GenerateStatus.FAILED,
+                errors=outcome.error_messages(),
+                kb_snapshot=kb_snapshot,
+            )
+        logger.info(
+            "generate_flow: basic details pack (name + demographic + mobile, 0 LLM tokens)"
+        )
+        return GenerateResult(
+            status=GenerateStatus.PROPOSAL,
+            form=form,
+            warnings=[
+                "Inserted Basic Details (name, demographic fields, and mobile) "
+                "from the Knowledge Base."
+            ],
+            kb_snapshot=kb_snapshot,
+        )
+
     if prompt_is_name_plus_demographic_pack(description):
         form = {
             "sections": [
@@ -410,12 +443,10 @@ async def run_generate_flow(
                 ],
                 kb_snapshot=kb_snapshot,
             )
-        merged = {
-            "sections": list(kb_form.get("sections") or []) + extra_sections,
-            "crossFieldValidators": list(kb_form.get("crossFieldValidators") or [])
-            + list(extra.get("crossFieldValidators") or []),
-        }
+        merged, merge_warnings = merge_generated_sections(kb_form, extra)
         ensure_form_l1_defaults(merged)
+        merged, dob_notes = _fix_date_of_birth_fields(merged)
+        kb_warnings = kb_warnings + dob_notes + merge_warnings
         logger.info(
             "generate_flow: merged %d extra section(s) with %d KB section(s)",
             len(extra_sections),
@@ -471,6 +502,8 @@ def _parse_and_validate(
     if kb_snapshot:
         form, bind_warnings = bind_kb_to_form(form, kb_snapshot, user_text)
         kb_warnings.extend(bind_warnings)
+    form, dob_notes = _fix_date_of_birth_fields(form)
+    kb_warnings.extend(dob_notes)
 
     from app.core.form_merge import ensure_unique_field_ids
 

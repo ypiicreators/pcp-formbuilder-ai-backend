@@ -13,6 +13,7 @@ EKYC_SECTION_ID = "beneficiary_ekyc"
 DETAILS_SECTION_ID = "applicant_details"
 NAME_PAIR_SECTION_ID = "applicant_name_section"
 DEMOGRAPHIC_SECTION_ID = "demographic_details_section"
+CONTACT_SECTION_ID = "contact_details_section"
 
 _NAME_PAIR_RE = re.compile(
     r"\b(applicant\s+name|full\s+name|name\s+in\s+english|name\s+english)\b",
@@ -237,6 +238,74 @@ def demographic_gender_age_dob_section() -> dict[str, Any]:
     }
 
 
+def _scrub_basic_details_pack_keywords(text: str) -> str:
+    """Remove keywords served by the basic-details KB pack before other-intent checks."""
+    return re.sub(
+        r"\b("
+        r"mobile(?:\s+number)?|phone|contact\s+number|basic\s+details|section|sections|"
+        r"create|add|with|and|full\s+name|date\s+of\s+birth|dob|gender|age"
+        r")\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def requested_mobile_number(instruction: str | None) -> bool:
+    text = (instruction or "").strip()
+    return bool(re.search(r"\b(mobile|phone)\b", text, re.IGNORECASE))
+
+
+def mobile_contact_section() -> dict[str, Any]:
+    """Canonical mobile_number (phone) with INDIA_MOBILE validators."""
+    return {
+        "id": CONTACT_SECTION_ID,
+        "title": _lab("Contact Details", "ਸੰਪਰਕ ਵੇਰਵੇ"),
+        "fields": [
+            {
+                "id": "mobile_number",
+                "type": "phone",
+                "label": _lab("Mobile Number", "ਮੋਬਾਈਲ ਨੰਬਰ"),
+                "placeholder": _ph(
+                    "Enter 10-digit mobile number",
+                    "10 ਅੰਕਾਂ ਦਾ ਮੋਬਾਈਲ ਨੰਬਰ ਦਾਖਲ ਕਰੋ",
+                ),
+                "required": True,
+                "autofillFromProfile": "MobileNo",
+                "validators": [
+                    {"type": "minLength", "value": 10},
+                    {"type": "maxLength", "value": 10},
+                    {
+                        "type": "regex",
+                        "pattern": "^[6-9][0-9]{9}$",
+                        "errorMessage": _lab(
+                            "Invalid mobile number",
+                            "ਅਵੈਧ ਮੋਬਾਈਲ ਨੰਬਰ",
+                        ),
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def prompt_is_basic_details_pack(description: str | None) -> bool:
+    """
+    Form-builder quick action: Full Name + DOB + Gender + Mobile — all from KB, no LLM.
+    """
+    text = description or ""
+    if not requested_applicant_name_pair(text):
+        return False
+    if not requested_demographic_gender_age_dob(text):
+        return False
+    if not requested_mobile_number(text):
+        return False
+    scrubbed = _scrub_basic_details_pack_keywords(text)
+    if _OTHER_FORM_INTENT_RE.search(scrubbed):
+        return False
+    return True
+
+
 def prompt_is_name_plus_demographic_pack(description: str | None) -> bool:
     """Applicant name EN/PA section plus gender/age/DOB — serve from KB helpers, no LLM."""
     text = description or ""
@@ -244,7 +313,10 @@ def prompt_is_name_plus_demographic_pack(description: str | None) -> bool:
         return False
     if not requested_demographic_gender_age_dob(text):
         return False
-    if _OTHER_FORM_INTENT_RE.search(text):
+    if requested_mobile_number(text):
+        return False
+    scrubbed = _scrub_basic_details_pack_keywords(text)
+    if _OTHER_FORM_INTENT_RE.search(scrubbed):
         return False
     return True
 

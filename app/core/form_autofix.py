@@ -340,6 +340,13 @@ def ensure_form_l1_defaults(
                     _ensure_file_upload_defaults(col)
 
     _fix_en_to_pa_transliteration(form)
+    from app.kb.form_coercion import _fix_date_of_birth_fields
+
+    fixed, _ = _fix_date_of_birth_fields(form)
+    if fixed is not form:
+        form["sections"] = fixed.get("sections")
+        if "crossFieldValidators" in fixed:
+            form["crossFieldValidators"] = fixed["crossFieldValidators"]
 
 
 def _english_twin_id(pa_id: str) -> str | None:

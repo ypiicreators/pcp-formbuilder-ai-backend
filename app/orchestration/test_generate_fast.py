@@ -227,6 +227,31 @@ def test_prompt_blocks_only_name_and_address():
     assert prompt_is_kb_section_blocks_only(mixed) is True
 
 
+def test_basic_details_quick_prompt_skips_llm(monkeypatch):
+    """UI chip: Full Name, DOB, Gender, Mobile — KB only, unique field ids."""
+
+    async def fake_kb():
+        return []
+
+    monkeypatch.setattr("app.orchestration.generate_flow.fetch_live_kb", fake_kb)
+    prompt = (
+        "Create a Basic Details section with Full Name, Date of Birth, "
+        "Gender, and Mobile Number"
+    )
+    res = asyncio.run(run_generate_flow(prompt, _Boom()))
+    assert res.status is GenerateStatus.PROPOSAL, res.errors
+    field_ids = [f["id"] for s in res.form["sections"] for f in s.get("fields") or []]
+    assert len(field_ids) == len(set(field_ids)), field_ids
+    assert {
+        "applicant_name",
+        "applicant_name_pa",
+        "gender",
+        "date_of_birth",
+        "age",
+        "mobile_number",
+    }.issubset(set(field_ids))
+
+
 def test_applicant_name_pair_from_kb_not_address(monkeypatch):
     async def fake_kb():
         return []
